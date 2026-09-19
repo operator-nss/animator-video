@@ -499,6 +499,20 @@ async def handle_export(request):
                               'atlas': f'outputs/{name}/walk-atlas.png',
                               'loopmp4': f'outputs/{name}/walk-loop.mp4'})
 
+async def _raise_dialog():
+    """Activate the folder dialog window(s) by title, retrying briefly."""
+    ps = ("$w = New-Object -ComObject WScript.Shell; " +
+          "foreach ($t in @('Обзор папок','Browse For Folder','Папка для генераций анимаций')) { " +
+          "for ($i = 0; $i -lt 12; $i++) { if ($w.AppActivate($t)) { exit }; Start-Sleep -Milliseconds 250 } }")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            'powershell', '-NoProfile', '-Command', ps,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        await asyncio.wait_for(proc.communicate(), timeout=8)
+    except Exception:
+        pass
+
 async def handle_pick_folder(request):
     """Native Windows folder picker via a short-lived PowerShell dialog process."""
     ps = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
@@ -512,7 +526,9 @@ async def handle_pick_folder(request):
             'powershell', '-NoProfile', '-STA', '-Command', ps,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=600)
+        # Bring the dialog window to the foreground shortly after it appears.
+        asyncio.create_task(_raise_dialog())
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=180)
     except Exception as exc:
         raise web.HTTPBadRequest(text=f'Диалог не удалось открыть: {exc}')
     path = out.decode('utf-8', errors='replace').strip()
@@ -1519,6 +1535,7 @@ $('pickDir').onclick = async () => {
   try {
     const r = await api('/api/pick-folder', { method: 'POST' });
     if (r.path) { $('outDir').value = r.path; localStorage.setItem('outDir', r.path); }
+    else { $('outDir').focus(); $('outDir').title = 'Можно ввести путь вручную, например D:\MyGame\anims'; }
   } catch (e) { alert('Не удалось открыть диалог: ' + e.message); }
   $('pickDir').disabled = false;
   $('pickDir').textContent = '📂';
