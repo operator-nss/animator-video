@@ -14,6 +14,10 @@ CANVAS = 480      # model-facing square canvas
 FIT = CANVAS - 32  # source fits into this box, >=16 px blue margin on every side
 CHROMA = {'green': 0x00FF00, 'blue': 0x0000FF, 'magenta': 0xFF00FF}
 CHROMA_TEXT = {'green': 'green RGB(0,255,0)', 'blue': 'blue RGB(0,0,255)', 'magenta': 'magenta RGB(255,0,255)'}
+# Appended to user-written prompts so chroma keying keeps working.
+CHROMA_TAIL = {c: 'The background remains perfectly uniform solid chroma-key ' + t +
+    ', without shadows, gradients, scenery or lighting changes. Keep a clear margin around the character throughout the movement.'
+    for c, t in CHROMA_TEXT.items()}
 
 def request(base, path, data=None):
     encoded = None if data is None else json.dumps(data).encode()

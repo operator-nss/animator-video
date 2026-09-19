@@ -21,7 +21,7 @@ from aiohttp import web
 sys.path.insert(0, str(Path(__file__).parent))
 from export_frames import export  # noqa: E402
 from find_loop import suggest as suggest_loop  # noqa: E402
-from generate import ROOT, workflow as build_workflow, PRESETS, CHROMA, CHROMA_TEXT  # noqa: E402
+from generate import ROOT, workflow as build_workflow, PRESETS, CHROMA, CHROMA_TEXT, CHROMA_TAIL  # noqa: E402
 
 COMFY_URL = 'http://127.0.0.1:8188'
 PORT = 8788
@@ -129,6 +129,7 @@ def run_info(d):
             graph = json.loads(wf.read_text(encoding='utf-8'))
             image = graph.get('5', {}).get('inputs', {}).get('image')
             fps = graph.get('14', {}).get('inputs', {}).get('fps')
+            info['prompt'] = (graph.get('7', {}).get('inputs', {}).get('text', '') or '')[:4000]
             if graph.get('9', {}).get('class_type') == 'HunyuanVideo15ImageToVideoLoop':
                 info['loop'] = True
             for node in graph.values():
@@ -363,6 +364,9 @@ async def handle_generate(request):
     preset = body.get('preset', 'walk')
     seed = int(body.get('seed', 19092026))
     bg = body.get('bg', 'green')
+    custom_prompt = str(body.get('prompt') or '').strip()
+    if custom_prompt and not 10 <= len(custom_prompt) <= 4000:
+        raise web.HTTPBadRequest(text='Промпт: от 10 до 4000 символов')
     length = int(body.get('length', 97))
     fps = round(float(body.get('fps', 24)), 3)
     loop = bool(body.get('loop', False))
@@ -379,7 +383,9 @@ async def handle_generate(request):
         outdir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise web.HTTPBadRequest(text=f'Папка вывода недоступна: {exc}')
-    if preset not in PRESETS:
+    if custom_prompt:
+        preset = 'custom'
+    elif preset not in PRESETS:
         raise web.HTTPBadRequest(text=f'Неизвестный пресет {preset}')
     if bg not in CHROMA:
         raise web.HTTPBadRequest(text=f'Неизвестный цвет фона {bg}')
@@ -390,7 +396,10 @@ async def handle_generate(request):
     shutil.copy2(source, comfy_input)
     run_name = f'{source.stem}-{preset}-{seed}'
     (ROOT/'outputs'/run_name).mkdir(parents=True, exist_ok=True)
-    prompt = (ROOT/'workflows/prompts'/f'{preset}.txt').read_text(encoding='utf-8').replace('{chroma}', CHROMA_TEXT[bg])
+    if custom_prompt:
+        prompt = custom_prompt.replace('{chroma}', CHROMA_TEXT[bg]) + ' ' + CHROMA_TAIL[bg]
+    else:
+        prompt = (ROOT/'workflows/prompts'/f'{preset}.txt').read_text(encoding='utf-8').replace('{chroma}', CHROMA_TEXT[bg])
     graph = build_workflow(comfy_input.name, prompt, seed, f'{source.stem}-{preset}', bg, length, fps, loop)
     (ROOT/'outputs'/run_name/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')
     client_id = uuid.uuid4().hex
@@ -880,6 +889,12 @@ img.wide { width:420px; border-radius:6px;
   <div class="panel settings">
     <h2>Настройки анимации</h2>
     <div class="presets" id="presets"></div>
+    <div class="form-row hidden" id="customRow" style="width:100%">
+      <label class="field" style="flex:1">
+        промпт — что должен делать персонаж
+        <textarea id="customPrompt" rows="4" style="width:100%;resize:vertical" placeholder="Опишите движение на английском, например: The character slowly draws a sword, swings it twice, then returns to a ready stance…"></textarea>
+      </label>
+    </div>
     <div class="form-row">
       <div class="slider">
         <div class="srow"><span class="sname">длительность</span><span class="sval" id="lengthVal">4 с</span></div>
@@ -1016,10 +1031,10 @@ img.wide { width:420px; border-radius:6px;
 
 <script>
 const $ = id => document.getElementById(id);
-const PRESET_RU = {idle:'Стояние', walk:'Ходьба', run:'Бег', attack:'Атака', hit:'Урон', death:'Смерть',
+const PRESET_RU = {custom:'Своё', idle:'Стояние', walk:'Ходьба', run:'Бег', attack:'Атака', hit:'Урон', death:'Смерть',
                    jump:'Прыжок', fall:'Падение', block:'Блок', cast:'Каст', dash:'Рывок', crouch:'Присед', spawn:'Появление',
                    victory:'Победа', swim:'Плавание'};
-const PRESET_ICON = {idle:'🧍', walk:'🚶', run:'🏃', attack:'⚔️', hit:'💥', death:'💀',
+const PRESET_ICON = {custom:'✍️', idle:'🧍', walk:'🚶', run:'🏃', attack:'⚔️', hit:'💥', death:'💀',
                      jump:'🦘', fall:'🪂', block:'🛡️', cast:'✨', dash:'💨', crouch:'🧎', spawn:'🌀',
                      victory:'🏆', swim:'🏊'};
 const PRESET_DESC = {idle:'дыхание, лёгкое покачивание', walk:'шаги на месте, цикл', run:'быстрый бег, цикл',
@@ -1374,6 +1389,233 @@ document.addEventListener('click', e => {
   if (!e.target.closest('.rmenu')) document.querySelectorAll('.rmenu.open').forEach(m => m.classList.remove('open'));
 });
 
+async function loadInputs() {
+  const names = await api('/api/inputs');
+  $('existing').innerHTML = '<option value="">…или выбрать из готовых в inputs</option>' +
+    names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+}
+async function loadPresets() {
+  const list = await api('/api/presets');
+  oneshotIds = new Set(list.filter(p => p.oneshot).map(p => p.id));
+  $('presets').innerHTML = list.map(p => `
+    <button class="preset${p.id === preset ? ' active' : ''}" data-preset="${esc(p.id)}">
+      <span class="ic">${PRESET_ICON[p.id] || '🎬'} ${p.oneshot ? '<span class="once">1×</span>' : ''}</span>
+      <span>${PRESET_RU[p.id] || p.id}</span>
+      <small>${PRESET_DESC[p.id] || ''}</small>
+    </button>`).join('');
+  const custom = document.createElement('button');
+  custom.className = 'preset' + (preset === 'custom' ? ' active' : '');
+  custom.dataset.preset = 'custom';
+  custom.innerHTML = '<span class="ic">✍️</span><span>Своё описание</span><small>любой текст промпта</small>';
+  $('presets').appendChild(custom);
+  $('presets').querySelectorAll('.preset').forEach(b => b.onclick = () => {
+    preset = b.dataset.preset;
+    $('presets').querySelectorAll('.preset').forEach(x => x.classList.toggle('active', x === b));
+    $('customRow').classList.toggle('hidden', preset !== 'custom');
+  });
+}
+function presetChip(p, cls) {
+  const one = oneshotIds.has(p);
+  return `<span class="chip${one ? ' one' : ''}${cls ? ' ' + cls : ''}">${PRESET_ICON[p] || '🎬'} ${PRESET_RU[p] || p}</span>`;
+}
+
+async function loadPresets() {
+  const list = await api('/api/presets');
+  oneshotIds = new Set(list.filter(p => p.oneshot).map(p => p.id));
+  $('presets').innerHTML = list.map(p => `
+    <button class="preset${p.id === preset ? ' active' : ''}" data-preset="${esc(p.id)}">
+      <span class="ic">${PRESET_ICON[p.id] || '🎬'} ${p.oneshot ? '<span class="once">1×</span>' : ''}</span>
+      <span>${PRESET_RU[p.id] || p.id}</span>
+      <small>${PRESET_DESC[p.id] || ''}</small>
+    </button>`).join('');
+  const custom = document.createElement('button');
+  custom.className = 'preset' + (preset === 'custom' ? ' active' : '');
+  custom.dataset.preset = 'custom';
+  custom.innerHTML = '<span class="ic">✍️</span><span>Своё описание</span><small>любой текст промпта</small>';
+  $('presets').appendChild(custom);
+  $('presets').querySelectorAll('.preset').forEach(b => b.onclick = () => {
+    preset = b.dataset.preset;
+    $('presets').querySelectorAll('.preset').forEach(x => x.classList.toggle('active', x === b));
+    $('customRow').classList.toggle('hidden', preset !== 'custom');
+  });
+}
+function presetChip(p, cls) {
+  const one = oneshotIds.has(p);
+  return `<span class="chip${one ? ' one' : ''}${cls ? ' ' + cls : ''}">${PRESET_ICON[p] || '🎬'} ${PRESET_RU[p] || p}</span>`;
+}
+
+function setImage(name) {
+  currentImage = name;
+  if (name) {
+    $('charImg').src = fileUrl('inputs/' + name);
+    $('charImg').classList.remove('hidden');
+    $('charClear').classList.remove('hidden');
+    $('dropHint').classList.add('hidden');
+  } else {
+    $('charImg').classList.add('hidden');
+    $('charClear').classList.add('hidden');
+    $('dropHint').classList.remove('hidden');
+    $('existing').value = '';
+  }
+  $('go').disabled = !currentImage;
+}
+$('drop').onclick = e => { if (e.target.id !== 'charClear') $('file').click(); };
+$('btnReplace').onclick = () => $('file').click();
+$('charClear').onclick = e => { e.stopPropagation(); setImage(null); };
+$('file').onchange = e => e.target.files[0] && upload(e.target.files[0]);
+$('drop').ondragover = e => { e.preventDefault(); $('drop').classList.add('hover'); };
+$('drop').ondragleave = () => $('drop').classList.remove('hover');
+$('drop').ondrop = e => { e.preventDefault(); $('drop').classList.remove('hover'); upload(e.dataTransfer.files[0]); };
+$('existing').onchange = () => setImage($('existing').value || null);
+
+async function upload(file) {
+  if (!file.name.toLowerCase().endsWith('.png')) { alert('Нужен PNG'); return; }
+  const fd = new FormData(); fd.append('file', file);
+  try {
+    const info = await api('/api/upload', { method: 'POST', body: fd });
+    setImage(info.name);
+    loadInputs().then(() => $('existing').value = info.name);
+  } catch (e) { alert('Ошибка загрузки: ' + e.message); }
+}
+
+$('dice').onclick = () => { $('seed').value = Math.floor(Math.random() * 1e8); };
+function syncSeed() {
+  const rnd = $('seedRnd').checked;
+  $('seed').disabled = rnd;
+  $('dice').disabled = rnd;
+}
+$('seedRnd').onchange = syncSeed;
+syncSeed();
+let bgVal = 'green';
+$('bgSeg').querySelectorAll('button').forEach(b => b.onclick = () => {
+  bgVal = b.dataset.bg;
+  $('bgSeg').querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b));
+});
+function bindRange(el, badge, fmt) {
+  const upd = () => {
+    const pct = (el.value - el.min) / Math.max(el.max - el.min, 1) * 100;
+    el.style.setProperty('--fill', pct + '%');
+    if (badge) badge.textContent = fmt(+el.value);
+  };
+  el.addEventListener('input', upd);
+  upd();
+}
+function setRange(id, v) { const el = $(id); el.value = v; el.dispatchEvent(new Event('input')); }
+bindRange($('lengthSel'), null, null);
+function durFrames() { return +$('lengthSel').value * 24 + 1; }
+function updLen() {
+  const d = +$('lengthSel').value, frames = durFrames();
+  $('lengthVal').textContent = d + ' с · ' + frames + ' кадров · ' + (frames / d).toFixed(2) + ' fps';
+}
+$('lengthSel').addEventListener('input', updLen);
+updLen();
+bindRange($('expStart'), $('expStartVal'), v => 'от ' + v);
+bindRange($('expEnd'), $('expEndVal'), v => 'до ' + v);
+bindRange($('expStride'), $('expStrideVal'), v => 'шаг ' + v + ' · ' + (24 / v).toFixed(0) + ' fps');
+$('outDir').value = localStorage.getItem('outDir') || 'outputs';
+$('pickDir').onclick = async () => {
+  $('pickDir').disabled = true;
+  $('pickDir').textContent = '⏳';
+  try {
+    const r = await api('/api/pick-folder', { method: 'POST' });
+    if (r.path) { $('outDir').value = r.path; localStorage.setItem('outDir', r.path); }
+  } catch (e) { alert('Не удалось открыть диалог: ' + e.message); }
+  $('pickDir').disabled = false;
+  $('pickDir').textContent = '📂';
+};
+$('go').onclick = async () => {
+  if (!currentImage) return;
+  $('go').disabled = true;
+  const outdir = $('outDir').value.trim() || 'outputs';
+  localStorage.setItem('outDir', outdir);
+  const customText = preset === 'custom' ? $('customPrompt').value.trim() : '';
+  if (preset === 'custom' && customText.length < 10) { alert('Опишите движение (минимум 10 символов)'); $('go').disabled = false; return; }
+  try {
+    const res = await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ image: currentImage, project: curProject, chat: curChat,
+                             seed: $('seedRnd').checked ? Math.floor(Math.random() * 1e8) : (+$('seed').value || 0),
+                             prompt: customText || undefined,
+                             preset, bg: bgVal,
+                             length: durFrames(), fps: durFrames() / +$('lengthSel').value,
+                             loop: $('loopChk').checked, outdir }) });
+    tab = 'queue'; syncTabs(); pollJobs(); loadRuns();
+  } catch (e) { alert(e.message); }
+  $('go').disabled = !currentImage;
+};
+
+function syncTabs() {
+  $('tabQueue').classList.toggle('active', tab === 'queue');
+  $('tabDone').classList.toggle('active', tab === 'done');
+}
+$('tabQueue').onclick = () => { tab = 'queue'; syncTabs(); renderJobs(); };
+$('tabDone').onclick = () => { tab = 'done'; syncTabs(); renderJobs(); };
+$('btnClear').onclick = async () => { await api('/api/clear', {method:'POST'}); renderJobs(); };
+
+let lastJobs = [];
+let lastDoneCount = -1;
+async function pollJobs() {
+  try {
+    lastJobs = await api('/api/jobs'); renderJobs();
+    const done = lastJobs.filter(j => j.status !== 'running').length;
+    if (done !== lastDoneCount) { lastDoneCount = done; loadRuns(); }
+  } catch (e) {}
+}
+setInterval(pollJobs, 1500);
+
+function renderJobs() {
+  const active = lastJobs.filter(j => j.status === 'running');
+  const finished = lastJobs.filter(j => j.status !== 'running');
+  $('cntQueue').textContent = active.length;
+  $('cntQueue').classList.toggle('zero', !active.length);
+  $('cntDone').textContent = finished.length;
+  $('cntDone').classList.toggle('zero', !finished.length);
+  const list = tab === 'queue' ? active : finished;
+  if (!list.length) {
+    $('queueList').innerHTML = `<div class="empty">${tab === 'queue' ? 'Очередь пуста' : 'Пока ничего не завершено в этой сессии — результаты всех прогонов ниже'}</div>`;
+    return;
+  }
+  $('queueList').innerHTML = list.map(j => {
+    const meta = `${j.length ?? 97} кадров · ${+((j.fps ?? 24)).toFixed(2)} fps${j.loop ? ' · 🔁' : ''} · seed: ${j.seed}`;
+    const pct = j.progress && j.progress[1] ? Math.round(j.progress[0] / j.progress[1] * 100) : null;
+    const elapsed = (Date.now() / 1000 - j.started);
+    let stat, bar = '';
+    if (j.status === 'running') {
+      if (pct !== null) {
+        bar = `<div class="prog"><div class="bar" style="width:${pct}%"></div></div>`;
+        stat = `Генерация... ${pct}% · ${fmtEta(elapsed * (100 - pct) / Math.max(pct, 1))}`;
+      } else if (j.queue_pos) {
+        stat = `🕐 В очереди (позиция ${j.queue_pos})`;
+      } else {
+        bar = `<div class="prog"><div class="bar" style="width:8%"></div></div>`;
+        stat = `<span class="spin"></span>${esc(j.node || 'Подготовка...')}`;
+      }
+    } else if (j.status === 'done') { stat = '✓ Готово'; }
+    else if (j.status === 'cancelled') { stat = 'Отменено'; }
+    else { stat = `<span class="err">${esc(j.error || 'Ошибка')}</span>`; }
+    const actions = j.status === 'running'
+      ? `<button class="btn-cancel" data-cancel="${j.id}">⏹ Отменить</button>`
+      : (j.mp4 ? `<button class="btn-play-sm" data-play="${esc(j.mp4)}|${esc(j.run)}|${esc(j.preset)}">▶</button>
+                 <button class="btn-play-sm" data-loop="${esc(j.run)}|${esc(j.preset)}">🗡</button>` : '');
+    return `<div class="qrow">
+      <img src="${fileUrl(j.thumb)}" alt="">
+      <div class="qmain">
+        <div class="qname">${presetChip(j.preset)}<span class="ellip" title="${esc(j.run)}">${esc(j.run)}</span></div>
+        <div class="qmeta">${meta}</div>
+        ${bar}
+        <div class="qstat">${stat}</div>
+      </div>
+      <div style="display:flex;gap:6px">${actions}</div>
+    </div>`;
+  }).join('');
+  $('queueList').querySelectorAll('[data-cancel]').forEach(b =>
+    b.onclick = () => api('/api/cancel', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ job: b.dataset.cancel })}).then(pollJobs));
+  $('queueList').querySelectorAll('[data-play]').forEach(b =>
+    b.onclick = () => { const [mp4, name, p] = b.dataset.play.split('|'); playVideo(name, mp4, p); });
+  $('queueList').querySelectorAll('[data-loop]').forEach(b =>
+    b.onclick = () => { const [run, p] = b.dataset.loop.split('|'); selectRun(run, p); });
+}
+
 async function rerun(runName) {
   const r = lastRuns.find(x => x.name === runName);
   if (!r || !r.image) return;
@@ -1382,6 +1624,7 @@ async function rerun(runName) {
       body: JSON.stringify({ image: r.image, seed: r.seed ?? 0, preset: r.preset || 'walk',
                              bg: r.bg || 'green', outdir: r.dir || 'outputs',
                              project: r.project || curProject, chat: r.chat || curChat,
+                             prompt: r.preset === 'custom' ? r.prompt : undefined,
                              length: r.frames || 97, fps: r.fps ?? 24, loop: !!r.loop }) });
     tab = 'queue'; syncTabs(); pollJobs();
   } catch (e) { alert(e.message); }
