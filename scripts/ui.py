@@ -557,8 +557,8 @@ body { font-family: Inter, 'SF Pro Display', 'SF Pro Text', 'Segoe UI', system-u
 .pico { width:62px; height:62px; border-radius:15px; flex:none; display:flex; align-items:center;
   justify-content:center; font-size:30px; }
 .pmid { flex:1; min-width:0; }
-.pname { font-size:20px; font-weight:600; color:#F3F6FC; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.pcount { font-size:16px; font-weight:400; color:#91A1C1; margin-top:4px; }
+.pname { display:block; font-size:20px; font-weight:600; color:#F3F6FC; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.pcount { display:block; font-size:16px; font-weight:400; color:#91A1C1; margin-top:4px; }
 .pdots { width:40px; height:40px; flex:none; border:none; background:none; color:#91A1C1; cursor:pointer;
   display:flex; align-items:center; justify-content:center; border-radius:10px; position:relative; }
 .pdots:hover { background:rgba(255,255,255,.05); color:#F3F6FC; }
@@ -588,8 +588,8 @@ body { font-family: Inter, 'SF Pro Display', 'SF Pro Text', 'Segoe UI', system-u
   justify-content:center; color:#91A1C1; }
 .citem2.sel .cico { background:#0E1E38; color:#CFE0FF; }
 .cmid { flex:1; min-width:0; }
-.cname2 { font-size:18px; font-weight:600; color:#F3F6FC; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.cprev { font-size:15px; color:#91A1C1; margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.cname2 { display:block; font-size:18px; font-weight:600; color:#F3F6FC; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.cprev { display:block; font-size:15px; color:#91A1C1; margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .ctime { font-size:14.5px; color:#91A1C1; flex:none; font-variant-numeric:tabular-nums; align-self:flex-start; margin-top:6px; }
 .side-foot { flex:none; border-top:1px solid #253147; padding:10px 0 12px; }
 .allbtn { width:100%; background:none; border:1px solid transparent; color:#91A1C1; font-size:14px;
