@@ -1340,7 +1340,6 @@ function renderRuns() {
         <div class="chathead" title="Сделать активным чатом для генерации">
           ${(!viewAllChats && c.id === curChat) ? '<span class="dot" title="Активный чат — генерация идёт сюда"></span>' : ''}
           <h3>${esc(c.name)}</h3><span class="cnt2">${runs.length || ''}</span>
-          <button class="hbtn ced" title="Переименовать чат">✏️</button>
         </div>
         <div class="chatrow">${runs.map(runCard).join('') ||
           '<div class="chatempty">пусто — кликните по заголовку чата (станет активным) и сгенерируйте выше</div>'}</div>
@@ -1359,16 +1358,6 @@ function renderRuns() {
 function bindRunCards() {
   $('resGrid').querySelectorAll('.chathead').forEach(h => h.onclick = async e => {
     const sec = h.closest('.chatsec');
-    if (e.target.closest('.ced')) {
-      const proj = tree.projects.find(p => p.id === sec.dataset.proj);
-      const chat = proj && proj.chats.find(c => c.id === sec.dataset.chat);
-      const name = await askName('Переименовать чат', chat ? chat.name : '');
-      if (name && chat && name !== chat.name) {
-        await api('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'},
-          body: JSON.stringify({kind: 'chat', project: proj.id, chat: chat.id, name})});
-      }
-      await loadTree(); renderNav(); loadRuns(); return;
-    }
     curProject = sec.dataset.proj; curChat = sec.dataset.chat; viewAllChats = false;
     localStorage.setItem('proj', curProject); localStorage.setItem('chat', curChat);
     renderNav(); loadRuns();
