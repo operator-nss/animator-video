@@ -613,8 +613,8 @@ body { font-family: Inter, 'SF Pro Display', 'SF Pro Text', 'Segoe UI', system-u
 .plist::-webkit-scrollbar, .clist::-webkit-scrollbar { width:8px; }
 .plist::-webkit-scrollbar-thumb, .clist::-webkit-scrollbar-thumb { background:#223047; border-radius:4px; }
 .plist::-webkit-scrollbar-track, .clist::-webkit-scrollbar-track { background:transparent; }
-.pmenu { position:absolute; right:0; top:42px; background:#182131; border:1px solid #32405A; border-radius:10px;
-  min-width:170px; z-index:40; box-shadow:0 12px 32px rgba(0,0,0,.35); display:none; text-align:left; }
+.pmenu { position:fixed; background:#182131; border:1px solid #32405A; border-radius:10px;
+  min-width:170px; z-index:1000; box-shadow:0 12px 32px rgba(0,0,0,.45); display:block; text-align:left; }
 .pmenu.open { display:block; }
 .pmenu button { display:block; width:100%; background:none; border:none; color:#F3F6FC; font-size:14px;
   padding:10px 14px; cursor:pointer; }
@@ -1096,6 +1096,7 @@ const SVG_MSG = '<svg width="29" height="29" viewBox="0 0 24 24" fill="none" str
 let projFilter = '';
 
 function renderProjects() {
+  document.querySelectorAll('.pmenu.open').forEach(m => m.remove());
   const q = projFilter.trim().toLowerCase();
   const list = q ? tree.projects.filter(p => p.name.toLowerCase().includes(q)) : tree.projects;
   let html = list.map(p => {
@@ -1120,7 +1121,12 @@ function renderProjects() {
     const menu = document.createElement('div');
     menu.className = 'pmenu open';
     menu.innerHTML = '<button data-a="rename">✏️ Переименовать</button><button data-a="delete">🗑 Удалить</button>';
-    b.appendChild(menu);
+    document.body.appendChild(menu);
+    const r = b.getBoundingClientRect();
+    const mw = 180, mh = menu.offsetHeight || 92;
+    let left = Math.max(8, r.right - mw), top = r.bottom + 6;
+    if (top + mh > window.innerHeight - 8) top = Math.max(8, r.top - mh - 6);
+    menu.style.left = left + 'px'; menu.style.top = top + 'px';
     menu.querySelector('[data-a="rename"]').onclick = async ev => {
       ev.stopPropagation();
       menu.remove();
