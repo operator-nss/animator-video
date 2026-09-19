@@ -42,6 +42,26 @@ def safe_name(name):
     """Allow any filesystem-safe name (spaces, Cyrillic), block path tricks."""
     return bool(name) and not name.startswith('.') and not any(c in name for c in '/\\:')
 
+PROJECTS_FILE = ROOT/'.ui-projects.json'
+
+def load_projects():
+    try:
+        data = json.loads(PROJECTS_FILE.read_text(encoding='utf-8'))
+        if isinstance(data, dict) and isinstance(data.get('projects'), list):
+            return data
+    except Exception:
+        pass
+    return {'projects': []}
+
+def save_projects(data):
+    PROJECTS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+
+def find_chat(data, pid, cid):
+    proj = next((p for p in data['projects'] if p['id'] == pid), None)
+    if not proj:
+        return None, None
+    return proj, next((c for c in proj.get('chats', []) if c['id'] == cid), None)
+
 def load_registry():
     try:
         return json.loads(REGISTRY_FILE.read_text(encoding='utf-8'))
@@ -51,11 +71,21 @@ def load_registry():
 def save_registry(entries):
     REGISTRY_FILE.write_text(json.dumps(entries, indent=1), encoding='utf-8')
 
-def registry_add(name, directory):
+def registry_add(name, directory, project=None, chat=None):
     directory = str(Path(directory).resolve())
-    entries = [e for e in load_registry() if Path(e['dir']).resolve() != Path(directory)]
-    entries.insert(0, {'name': name, 'dir': directory})
+    entries = load_registry()
+    old = next((e for e in entries if Path(e['dir']).resolve() == Path(directory)), {})
+    if project is None:
+        project = old.get('project')
+    if chat is None:
+        chat = old.get('chat')
+    entries = [e for e in entries if Path(e['dir']).resolve() != Path(directory)]
+    entries.insert(0, {'name': name, 'dir': directory, 'project': project, 'chat': chat})
     save_registry(entries[-200:])
+
+def registry_lookup(directory):
+    target = Path(directory).resolve()
+    return next((e for e in load_registry() if Path(e['dir']).resolve() == target), {})
 
 def resolve_under(rel):
     """Resolve rel against ROOT (absolute allowed), confined to outputs/, inputs/ and registry run dirs."""
@@ -113,7 +143,8 @@ def run_info(d):
 def list_runs():
     seen, runs = set(), []
 
-    def add(d):
+    def add(d, reg=None):
+        reg = reg or {}
         d = Path(d)
         if not d.is_dir():
             return
@@ -128,6 +159,8 @@ def list_runs():
         runs.append({
             'name': d.name,
             'dir': key,
+            'project': reg.get('project'),
+            'chat': reg.get('chat'),
             'frames': len(files),
             'mp4': f'{key}\\{mp4.name}' if mp4 else None,
             'reference': f'{key}\\reference_00001_.png',
@@ -136,9 +169,9 @@ def list_runs():
         })
 
     for e in load_registry():
-        add(e['dir'])
+        add(e['dir'], e)
     for d in sorted(OUTPUTS.glob('*'), key=lambda p: p.stat().st_mtime, reverse=True):
-        add(d)
+        add(d, registry_lookup(d))
     runs.sort(key=lambda r: r['modified'], reverse=True)
     return runs
 
@@ -196,7 +229,7 @@ async def track_job(job_id, prompt_id, run_name, client_id):
                         job['error'] = f'Прогон остался в outputs: перенос в {target_root} не удался ({exc})'
                     final_dir = final_dir.resolve()
                     (final_dir/'history.json').write_text(json.dumps(entry, indent=2), encoding='utf-8')
-                    registry_add(run_name, final_dir)
+                    registry_add(run_name, final_dir, job.get('project'), job.get('chat'))
                     job['mp4'] = f'{final_dir}\\walk_00001_.mp4'
                     job['suggestion'] = await asyncio.to_thread(suggest_loop, frame_files(run_name))
                 elif job.get('cancelling'):
@@ -224,6 +257,54 @@ async def track_job(job_id, prompt_id, run_name, client_id):
 
 async def handle_index(request):
     return web.Response(text=PAGE, content_type='text/html', charset='utf-8')
+
+async def handle_tree(request):
+    data = load_projects()
+    if not data['projects']:
+        proj = {'id': uuid.uuid4().hex[:8], 'name': 'Проект 1', 'chats': [{'id': uuid.uuid4().hex[:8], 'name': 'Чат 1'}]}
+        data['projects'].append(proj)
+        save_projects(data)
+    return web.json_response(data)
+
+def _clean_name(body):
+    name = str(body.get('name') or '').strip()[:60]
+    if not name:
+        raise web.HTTPBadRequest(text='Пустое имя')
+    return name
+
+async def handle_project_create(request):
+    body = await request.json()
+    data = load_projects()
+    proj = {'id': uuid.uuid4().hex[:8], 'name': _clean_name(body), 'chats': []}
+    data['projects'].append(proj)
+    save_projects(data)
+    return web.json_response(proj)
+
+async def handle_chat_create(request):
+    body = await request.json()
+    data = load_projects()
+    proj = next((p for p in data['projects'] if p['id'] == body.get('project')), None)
+    if not proj:
+        raise web.HTTPNotFound(text='Проект не найден')
+    chat = {'id': uuid.uuid4().hex[:8], 'name': _clean_name(body)}
+    proj.setdefault('chats', []).append(chat)
+    save_projects(data)
+    return web.json_response(chat)
+
+async def handle_rename(request):
+    body = await request.json()
+    data = load_projects()
+    proj, chat = find_chat(data, body.get('project'), body.get('chat'))
+    if body.get('kind') == 'project':
+        if not proj:
+            raise web.HTTPNotFound(text='Проект не найден')
+        proj['name'] = _clean_name(body)
+    else:
+        if not chat:
+            raise web.HTTPNotFound(text='Чат не найден')
+        chat['name'] = _clean_name(body)
+    save_projects(data)
+    return web.json_response({'ok': True})
 
 async def handle_inputs(request):
     files = sorted((ROOT/'inputs').glob('*.png'))
@@ -268,6 +349,8 @@ async def handle_generate(request):
         raise web.HTTPBadRequest(text='Число кадров должно быть 4k+1 (49, 73, 97, 121)')
     if not 1 <= fps <= 120:
         raise web.HTTPBadRequest(text='fps от 1 до 60')
+    project = body.get('project')
+    chat = body.get('chat')
     outdir = Path(body.get('outdir') or OUTPUTS)
     if not outdir.is_absolute():
         outdir = ROOT/outdir
@@ -302,7 +385,7 @@ async def handle_generate(request):
     JOBS[job_id] = {'id': job_id, 'status': 'running', 'node': None, 'error': None, 'progress': None,
                      'run': run_name, 'mp4': None, 'suggestion': None, 'queue_pos': None,
                      'image': source.name, 'seed': seed, 'preset': preset, 'outdir': str(outdir),
-                     'length': length, 'fps': fps, 'loop': loop,
+                     'length': length, 'fps': fps, 'loop': loop, 'project': project, 'chat': chat,
                      'thumb': f'inputs/{source.name}', 'prompt_id': submitted['prompt_id'],
                      'started': time.time(), 'finished': None, 'cancelling': False}
     asyncio.create_task(track_job(job_id, submitted['prompt_id'], run_name, client_id))
@@ -439,7 +522,40 @@ PAGE = """<!doctype html>
 * { box-sizing:border-box; }
 body { margin:0; background:var(--bg); color:var(--text);
   font-family:"Segoe UI",system-ui,sans-serif; font-size:14px; }
-.wrap { max-width:1500px; margin:0 auto; padding:20px 24px 48px; }
+.wrap { flex:1; min-width:0; }
+.shell { display:flex; gap:18px; max-width:1500px; margin:0 auto; padding:20px 24px 48px; align-items:flex-start; }
+.side { width:250px; flex:none; background:var(--panel); border:1px solid var(--border); border-radius:12px;
+  padding:12px; position:sticky; top:20px; max-height:calc(100vh - 40px); overflow:auto; }
+.side-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; }
+.side-title { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.5px; }
+.icobtn { width:30px; height:30px; background:var(--panel2); border:1px solid var(--border);
+  border-radius:8px; color:var(--text); font-size:14px; }
+.icobtn:hover { border-color:var(--accent); }
+.pitem { display:flex; align-items:center; gap:6px; padding:8px 10px; border-radius:8px; cursor:pointer; }
+.pitem:hover { background:var(--panel2); }
+.pitem.active { background:#16233c; box-shadow:inset 0 0 0 1px var(--accent); }
+.pname { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:13.5px; }
+.pedit, .padd { visibility:hidden; background:none; border:none; font-size:12px; cursor:pointer; opacity:.8; padding:0 2px; }
+.pitem:hover .pedit, .pitem:hover .padd { visibility:visible; }
+.chats { padding-left:14px; }
+.citem { display:flex; align-items:center; gap:6px; padding:6px 10px; border-radius:8px; cursor:pointer;
+  color:var(--muted); font-size:13px; }
+.citem:hover { background:var(--panel2); color:var(--text); }
+.citem.active { background:#16233c; box-shadow:inset 0 0 0 1px var(--accent); color:var(--text); }
+.cname { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.cedit { visibility:hidden; background:none; border:none; font-size:11px; cursor:pointer; opacity:.8; }
+.citem:hover .cedit, .citem.active .cedit { visibility:visible; }
+.crumb { color:var(--muted); font-size:13px; padding:6px 2px; }
+.crumb b { color:var(--text); }
+.chatbar-row { display:flex; align-items:center; gap:10px; margin-bottom:14px; flex-wrap:wrap; }
+.chatbar { display:flex; gap:6px; flex-wrap:wrap; flex:1; }
+.chip2 { background:var(--panel2); border:1px solid var(--border); color:var(--text); border-radius:10px;
+  padding:6px 12px; font-size:13px; display:inline-flex; gap:6px; align-items:center; }
+.chip2:hover { border-color:#34507c; }
+.chip2.active { background:#16233c; border-color:var(--accent); }
+.chip2 .cedit { visibility:hidden; font-size:11px; }
+.chip2:hover .cedit, .chip2.active .cedit { visibility:visible; }
+.chip2.addch { color:var(--muted); }
 button { font:inherit; cursor:pointer; border:none; border-radius:8px; }
 input, select { font:inherit; background:var(--input); color:var(--text);
   border:1px solid var(--border); border-radius:8px; padding:8px 10px; outline:none; }
@@ -601,7 +717,15 @@ img.wide { width:420px; border-radius:6px;
   vertical-align:-2px; margin-right:6px; }
 @keyframes r { to { transform:rotate(360deg); } }
 </style></head><body>
-<div class="wrap">
+<div class="shell">
+<aside class="side">
+  <div class="side-head">
+    <span class="side-title">Проекты</span>
+    <button class="icobtn" id="projAdd" title="Новый проект">＋</button>
+  </div>
+  <div id="projList"></div>
+</aside>
+<main class="wrap">
 
 <header>
   <div class="brand">
@@ -616,6 +740,12 @@ img.wide { width:420px; border-radius:6px;
     <button class="btn-round" id="btnHelp">?</button>
   </div>
 </header>
+
+<section class="panel chatbar-row">
+  <span class="crumb" id="crumb"></span>
+  <span style="flex:1"></span>
+  <button class="btn-ghost" id="allChats" title="Показать генерации всех чатов">📋 Все чаты</button>
+</section>
 
 <section class="top">
   <div class="panel preview">
@@ -720,6 +850,7 @@ img.wide { width:420px; border-radius:6px;
   </div>
 </section>
 
+</main>
 </div>
 
 <div class="modal hidden" id="playerModal">
@@ -731,6 +862,15 @@ img.wide { width:420px; border-radius:6px;
       <span class="path" id="playerPath"></span>
       <button class="btn-ghost" id="playerOpen">Открыть папку</button>
     </div>
+  </div>
+</div>
+
+<div class="modal hidden" id="nameModal">
+  <div class="mbox" style="max-width:380px;width:90vw">
+    <button class="mclose" data-close>×</button>
+    <h3 id="nameModalTitle"></h3>
+    <input id="nameModalInput" style="width:100%" maxlength="60">
+    <div class="mrow"><span></span><button class="btn-primary" id="nameModalOk">Сохранить</button></div>
   </div>
 </div>
 
@@ -771,6 +911,7 @@ const PRESET_DESC = {idle:'дыхание, лёгкое покачивание',
                      spawn:'выход снизу в кадр, однократно', victory:'победный танец, цикл', swim:'гребки на месте, цикл'};
 let oneshotIds = new Set();
 let currentImage = null, preset = 'walk', tab = 'queue', selected = null, selectedBg = 'green', showAll = false;
+let tree = {projects: []}, curProject = null, curChat = null, viewAllChats = false;
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -793,6 +934,107 @@ function fmtEta(secs) {
   if (secs < 90) return `~${Math.max(5, Math.round(secs / 5) * 5)} сек`;
   return `~${Math.ceil(secs / 60)} мин`;
 }
+
+function askName(title, initial) {
+  return new Promise(resolve => {
+    $('nameModalTitle').textContent = title;
+    $('nameModalInput').value = initial || '';
+    $('nameModal').classList.remove('hidden');
+    setTimeout(() => { $('nameModalInput').focus(); $('nameModalInput').select(); }, 50);
+    const done = val => { $('nameModal').classList.add('hidden'); $('nameModalOk').onclick = null;
+      $('nameModalInput').onkeydown = null; resolve(val); };
+    $('nameModalOk').onclick = () => done($('nameModalInput').value.trim());
+    $('nameModalInput').onkeydown = e => { if (e.key === 'Enter') done($('nameModalInput').value.trim());
+      if (e.key === 'Escape') done(null); };
+  });
+}
+
+async function loadTree(keepSelection = true) {
+  tree = await api('/api/tree');
+  const savedP = keepSelection ? (curProject || localStorage.getItem('proj')) : null;
+  const savedC = keepSelection ? (curChat || localStorage.getItem('chat')) : null;
+  const proj = tree.projects.find(p => p.id === savedP) || tree.projects[0];
+  curProject = proj ? proj.id : null;
+  const chats = proj ? proj.chats : [];
+  const chat = chats.find(c => c.id === savedC) || chats[0];
+  curChat = chat ? chat.id : null;
+  renderNav();
+  localStorage.setItem('proj', curProject || '');
+  localStorage.setItem('chat', curChat || '');
+}
+
+function renderNav() {
+  $('projList').innerHTML = tree.projects.map(p => `
+    <div class="pgroup" data-p="${esc(p.id)}">
+      <div class="pitem${p.id === curProject ? ' active' : ''}" data-p="${esc(p.id)}" title="${esc(p.name)}">
+        <span class="pname">${esc(p.name)}</span>
+        <button class="padd" title="Добавить чат">＋</button>
+        <button class="pedit" title="Переименовать проект">✏️</button>
+      </div>
+      ${p.id === curProject ? `<div class="chats">` + p.chats.map(c => `
+        <div class="citem${c.id === curChat ? ' active' : ''}" data-c="${esc(c.id)}" title="${esc(c.name)}">
+          <span class="cname">${esc(c.name)}</span>
+          <button class="cedit" title="Переименовать чат">✏️</button>
+        </div>`).join('') + `</div>` : ''}
+    </div>`).join('') || '<div class="note" style="padding:8px 10px">Проектов нет — создайте первый</div>';
+  const proj = tree.projects.find(p => p.id === curProject);
+  const chat = proj && proj.chats.find(c => c.id === curChat);
+  $('crumb').innerHTML = proj ? `<b>${esc(proj.name)}</b>${chat ? ' → <b>' + esc(chat.name) + '</b>' : ''}` : '';
+  $('allChats').style.borderColor = viewAllChats ? 'var(--accent)' : '';
+  $('allChats').textContent = viewAllChats ? '📋 Все чаты ✓' : '📋 Все чаты';
+}
+
+$('projAdd').onclick = async () => {
+  const name = await askName('Новый проект', '');
+  if (!name) return;
+  const proj = await api('/api/projects', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name})});
+  curProject = proj.id; curChat = null; await loadTree(); loadRuns();
+};
+$('projList').addEventListener('click', async e => {
+  const citem = e.target.closest('.citem');
+  const pitem = e.target.closest('.pitem');
+  if (!citem && !pitem) return;
+  if (pitem) {
+    const proj = tree.projects.find(x => x.id === pitem.dataset.p);
+    if (e.target.closest('.padd')) {
+      const name = await askName('Новый чат в «' + (proj ? proj.name : '') + '»', '');
+      if (name && proj) {
+        const chat = await api('/api/chats', {method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({project: proj.id, name})});
+        curProject = proj.id; curChat = chat.id; viewAllChats = false;
+        await loadTree(); loadRuns();
+      }
+      return;
+    }
+    if (e.target.closest('.pedit')) {
+      const name = await askName('Переименовать проект', proj ? proj.name : '');
+      if (name && proj && name !== proj.name) {
+        await api('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({kind: 'project', project: proj.id, name})});
+      }
+      await loadTree(); return;
+    }
+    curProject = pitem.dataset.p; curChat = null; viewAllChats = false;
+    localStorage.setItem('proj', curProject);
+    await loadTree(); loadRuns();
+    return;
+  }
+  const proj = tree.projects.find(x => x.id === curProject) || tree.projects.find(x => x.chats.some(c => c.id === citem.dataset.c));
+  if (e.target.closest('.cedit')) {
+    const chat = proj && proj.chats.find(c => c.id === citem.dataset.c);
+    const name = await askName('Переименовать чат', chat ? chat.name : '');
+    if (name && chat && name !== chat.name) {
+      await api('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({kind: 'chat', project: proj.id, chat: chat.id, name})});
+    }
+    await loadTree(); return;
+  }
+  curProject = proj ? proj.id : null; curChat = citem.dataset.c; viewAllChats = false;
+  localStorage.setItem('proj', curProject || '');
+  localStorage.setItem('chat', curChat || '');
+  renderNav(); loadRuns();
+});
+$('allChats').onclick = () => { viewAllChats = !viewAllChats; renderNav(); loadRuns(); };
 
 async function loadInputs() {
   const names = await api('/api/inputs');
@@ -904,7 +1146,7 @@ $('go').onclick = async () => {
   localStorage.setItem('outDir', outdir);
   try {
     const res = await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ image: currentImage,
+      body: JSON.stringify({ image: currentImage, project: curProject, chat: curChat,
                              seed: $('seedRnd').checked ? Math.floor(Math.random() * 1e8) : (+$('seed').value || 0),
                              preset, bg: bgVal,
                              length: durFrames(), fps: durFrames() / +$('lengthSel').value,
@@ -998,8 +1240,13 @@ function fmtDur(frames, fps) {
   const s = frames / (fps || 24);
   return `0:${String(Math.max(1, Math.round(s))).padStart(2, '0')}`;
 }
+function visibleRuns() {
+  if (viewAllChats) return lastRuns;
+  return lastRuns.filter(r => r.project === curProject && r.chat === curChat);
+}
 function renderRuns() {
-  const runs = showAll ? lastRuns : lastRuns.slice(0, 6);
+  const src = visibleRuns();
+  const runs = showAll ? src : src.slice(0, 6);
   $('resGrid').innerHTML = runs.map(r => `
     <div class="rcard">
       <div class="rthumb">${r.preset ? presetChip(r.preset, 'onthumb') : ''}${r.loop ? '<span class="chip onthumb" style="left:auto;right:8px">🔁</span>' : ''}<img src="${fileUrl(r.reference)}" loading="lazy" alt=""><span class="badge">${fmtDur(r.frames, r.fps)}</span></div>
@@ -1021,6 +1268,10 @@ function renderRuns() {
         </div>
       </div>
     </div>`).join('');
+  if (!runs.length && !showAll) {
+    $('resGrid').innerHTML = `<div class="empty" style="grid-column:1/-1">${viewAllChats ? 'Генераций пока нет' : 'В этом чате пока нет генераций — сгенерируйте первую выше, она появится здесь'}</div>`;
+    return;
+  }
   $('resGrid').querySelectorAll('[data-play]').forEach(b =>
     b.onclick = () => { const [mp4, name, p] = b.dataset.play.split('|'); playVideo(name, mp4, p); });
   $('resGrid').querySelectorAll('[data-rerun]').forEach(b =>
@@ -1043,6 +1294,7 @@ async function rerun(runName) {
     await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ image: r.image, seed: r.seed ?? 0, preset: r.preset || 'walk',
                              bg: r.bg || 'green', outdir: r.dir || 'outputs',
+                             project: r.project || curProject, chat: r.chat || curChat,
                              length: r.frames || 97, fps: r.fps ?? 24, loop: !!r.loop }) });
     tab = 'queue'; syncTabs(); pollJobs();
   } catch (e) { alert(e.message); }
@@ -1158,13 +1410,18 @@ $('expGo').onclick = async () => {
   $('expGo').disabled = false;
 };
 
-loadPresets(); loadInputs(); pollJobs(); loadRuns();
+loadTree(false).then(loadRuns());
+loadPresets(); loadInputs(); pollJobs();
 </script>
 </body></html>"""
 
 def main():
     app = web.Application()
     app.router.add_get('/', handle_index)
+    app.router.add_get('/api/tree', handle_tree)
+    app.router.add_post('/api/projects', handle_project_create)
+    app.router.add_post('/api/chats', handle_chat_create)
+    app.router.add_post('/api/rename', handle_rename)
     app.router.add_get('/api/inputs', handle_inputs)
     app.router.add_get('/api/presets', handle_presets)
     app.router.add_post('/api/upload', handle_upload)
