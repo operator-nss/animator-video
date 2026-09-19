@@ -989,10 +989,17 @@ async function loadTree(keepSelection = true) {
 
 function renderNav() {
   $('projList').innerHTML = tree.projects.map(p => `
-    <div class="pitem${!viewAllChats && p.id === curProject ? ' active' : ''}" data-p="${esc(p.id)}" title="${esc(p.name)}">
-      <span class="pname">${esc(p.name)}</span>
-      <button class="padd" title="Добавить чат">＋</button>
-      <button class="pedit" title="Переименовать проект">✏️</button>
+    <div class="pgroup" data-p="${esc(p.id)}">
+      <div class="pitem${!viewAllChats && p.id === curProject ? ' active' : ''}" data-p="${esc(p.id)}" title="${esc(p.name)}">
+        <span class="pname">${esc(p.name)}</span>
+        <button class="padd" title="Добавить чат">＋</button>
+        <button class="pedit" title="Переименовать проект">✏️</button>
+      </div>
+      ${!viewAllChats && p.id === curProject ? `<div class="chats">` + p.chats.map(c => `
+        <div class="citem${c.id === curChat ? ' active' : ''}" data-c="${esc(c.id)}" data-p="${esc(p.id)}" title="${esc(c.name)}">
+          <span class="cname">${esc(c.name)}</span>
+          <button class="cedit" title="Переименовать чат">✏️</button>
+        </div>`).join('') + `</div>` : ''}
     </div>`).join('') || '<div class="note" style="padding:8px 10px">Проектов нет — создайте первый</div>';
   $('allProjects').classList.toggle('active', viewAllChats);
   const proj = tree.projects.find(p => p.id === curProject);
@@ -1008,6 +1015,25 @@ $('projAdd').onclick = async () => {
   curProject = proj.id; curChat = null; await loadTree(); loadRuns();
 };
 $('projList').addEventListener('click', async e => {
+  const citem = e.target.closest('.citem');
+  if (citem) {
+    const proj = tree.projects.find(x => x.id === citem.dataset.p);
+    if (e.target.closest('.cedit')) {
+      const chat = proj && proj.chats.find(c => c.id === citem.dataset.c);
+      const name = await askName('Переименовать чат', chat ? chat.name : '');
+      if (name && chat && name !== chat.name) {
+        await api('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({kind: 'chat', project: proj.id, chat: chat.id, name})});
+      }
+      await loadTree(); return;
+    }
+    curProject = citem.dataset.p; curChat = citem.dataset.c; viewAllChats = false;
+    localStorage.setItem('proj', curProject); localStorage.setItem('chat', curChat);
+    renderNav(); loadRuns();
+    const sec = document.querySelector('.chatsec[data-chat="' + curChat + '"]');
+    if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
   const pitem = e.target.closest('.pitem');
   if (!pitem) return;
   const proj = tree.projects.find(x => x.id === pitem.dataset.p);
