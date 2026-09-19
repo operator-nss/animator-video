@@ -631,7 +631,7 @@ img.wide { width:420px; border-radius:6px;
     <div class="presets" id="presets"></div>
     <div class="form-row">
       <div class="slider">
-        <div class="srow"><span class="sname">длительность</span><span class="sval" id="lengthVal">4.0 с · 97 кадров</span></div>
+        <div class="srow"><span class="sname">длительность</span><span class="sval" id="lengthVal">97 кадров · 4.04 с</span></div>
         <input type="range" id="lengthSel" min="13" max="121" step="12" value="97">
       </div>
       <div class="slider">
@@ -666,7 +666,7 @@ img.wide { width:420px; border-radius:6px;
           <button class="dice" id="pickDir" title="Выбрать папку">📂</button>
         </span></label>
     </div>
-    <div class="caption">Задача будет поставлена в очередь; ходьба/бег/стояние — циклы, атака/урон/смерть — одноразовые. Прогон создаётся в outputs и по готовности переносится в выбранную папку. fps меняет скорость воспроизведения готового видео (генерация всегда 24 к/с).</div>
+    <div class="caption">Задача будет поставлена в очередь; ходьба/бег/стояние — циклы, атака/урон/смерть — одноразовые. Прогон создаётся в outputs и по готовности переносится в выбранную папку. fps меняет скорость воспроизведения готового видео (генерация всегда 24 к/с). Модель генерирует только 4k+1 кадров, поэтому длительность не круглая: например, 25 кадров = 1.04 с.</div>
   </div>
 </section>
 
@@ -868,7 +868,7 @@ function bindRange(el, badge, fmt) {
   upd();
 }
 function setRange(id, v) { const el = $(id); el.value = v; el.dispatchEvent(new Event('input')); }
-bindRange($('lengthSel'), $('lengthVal'), v => ((v - 1) / 24).toFixed(2).replace(/\.?0+$/, '') + ' с · ' + v + ' кадров');
+bindRange($('lengthSel'), $('lengthVal'), v => v + ' кадров · ' + (v / 24).toFixed(2) + ' с');
 bindRange($('fpsSel'), $('fpsVal'), v => String(v));
 bindRange($('expStart'), $('expStartVal'), v => 'от ' + v);
 bindRange($('expEnd'), $('expEndVal'), v => 'до ' + v);
