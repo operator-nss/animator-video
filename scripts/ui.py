@@ -35,6 +35,106 @@ NODE_NAMES = {
     '13': 'Сохранение кадров', '15': 'Кодирование mp4',
 }
 JOBS = {}
+MODELS = [
+    ('diffusion_models', 'hunyuanvideo1.5_480p_i2v_step_distilled_fp8_scaled.safetensors'),
+    ('text_encoders', 'qwen_2.5_vl_7b_fp8_scaled.safetensors'),
+    ('text_encoders', 'byt5_small_glyphxl_fp16.safetensors'),
+    ('clip_vision', 'sigclip_vision_patch14_384.safetensors'),
+    ('vae', 'hunyuanvideo15_vae_fp16.safetensors'),
+]
+SETUP = {'running': False, 'done': False, 'error': None, 'files': {}, 'lines': []}
+
+def setup_line(line):
+    line = line.strip()
+    if not line:
+        return
+    SETUP['lines'] = (SETUP['lines'] + [line])[-40:]
+    if line.startswith('Downloading '):
+        name = line.split('Downloading ', 1)[1].rssplit(':', 1)[0] if False else line.split('Downloading ', 1)[1].split(':')[0]
+        SETUP['files'][name] = {'state': 'downloading', 'pct': 0}
+    elif line.startswith('Verified '):
+        SETUP['files'][line.split('Verified ', 1)[1]] = {'state': 'done', 'pct': 100}
+    elif ' chunks' in line and ':' in line:
+        head, tail = line.rsplit(':', 1)
+        name = head.strip().removesuffix('.partial')
+        try:
+            done, total = tail.strip().split(' ')[0].split('/')
+            pct = round(int(done) / max(int(total), 1) * 100)
+            SETUP['files'][name] = {'state': 'downloading', 'pct': pct}
+        except Exception:
+            pass
+
+async def setup_download_task():
+    SETUP.update({'running': True, 'done': False, 'error': None, 'files': {}, 'lines': []})
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, 'download_models.py',
+            cwd=str(Path(__file__).parent),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            setup_line(raw.decode('utf-8', errors='replace'))
+        code = await proc.wait()
+        if code == 0:
+            SETUP['done'] = True
+        else:
+            SETUP['error'] = 'Загрузчик завершился с кодом ' + str(code)
+    except Exception as exc:
+        SETUP['error'] = str(exc)
+    finally:
+        SETUP['running'] = False
+
+async def handle_readiness(request):
+    models = []
+    for folder, name in MODELS:
+        path = ROOT/'runtime/ComfyUI/models'/folder/name
+        models.append({'folder': folder, 'name': name,
+                       'ok': path.is_file() and path.stat().st_size > 0})
+    comfy_dir = (ROOT/'runtime/ComfyUI/main.py').is_file()
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f'{COMFY_URL}/system_stats', timeout=aiohttp.ClientTimeout(total=3)) as resp:
+                server_up = resp.status == 200
+    except Exception:
+        server_up = False
+    return web.json_response({'models': models, 'all_models_ok': all(m['ok'] for m in models),
+                              'comfy_dir': comfy_dir, 'server_up': server_up,
+                              'downloading': SETUP['running']})
+
+async def handle_setup_models(request):
+    if SETUP['running']:
+        return web.json_response({'ok': False, 'reason': 'already running'})
+    missing = any(not (ROOT/'runtime/ComfyUI/models'/f/n).is_file() for f, n in MODELS)
+    if not missing:
+        return web.json_response({'ok': True, 'reason': 'nothing to do'})
+    asyncio.create_task(setup_download_task())
+    return web.json_response({'ok': True})
+
+async def handle_setup_models_status(request):
+    return web.json_response(SETUP)
+
+async def handle_setup_comfy(request):
+    if not (ROOT/'runtime/ComfyUI/main.py').is_file():
+        raise web.HTTPBadRequest(text='ComfyUI не найден в runtime/')
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f'{COMFY_URL}/system_stats', timeout=aiohttp.ClientTimeout(total=3)):
+                return web.json_response({'ok': True, 'reason': 'already running'})
+    except Exception:
+        pass
+    ps = ("Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass'," +
+          f"'-File','{ROOT / "start-comfyui.ps1"}' -WorkingDirectory '{ROOT}' -WindowStyle Hidden " +
+          f"-RedirectStandardOutput '{ROOT / "outputs/comfyui-server.log"}' " +
+          f"-RedirectStandardError '{ROOT / "outputs/comfyui-server.err.log"}'")
+    proc = await asyncio.create_subprocess_exec(
+        'powershell', '-NoProfile', '-Command', ps,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+    await proc.wait()
+    return web.json_response({'ok': True})
 CONTENT_TYPES = {'.png': 'image/png', '.mp4': 'video/mp4', '.webp': 'image/webp',
                  '.json': 'application/json', '.txt': 'text/plain; charset=utf-8'}
 
@@ -1014,6 +1114,13 @@ img.wide { width:420px; border-radius:6px;
   </div>
 </div>
 
+<div class="modal hidden" id="setupModal" style="z-index:200">
+  <div class="mbox" style="max-width:600px;width:92vw">
+    <h3 id="setupTitle">Первоначальная настройка</h3>
+    <div id="setupBody"></div>
+  </div>
+</div>
+
 <div class="modal hidden" id="nameModal">
   <div class="mbox" style="max-width:380px;width:90vw">
     <button class="mclose" data-close>×</button>
@@ -1659,7 +1766,7 @@ function playVideo(name, mp4, presetId) {
 document.querySelectorAll('[data-close]').forEach(b =>
   b.onclick = () => b.closest('.modal').classList.add('hidden'));
 document.querySelectorAll('.modal').forEach(m =>
-  m.addEventListener('click', e => { if (e.target === m) m.classList.add('hidden'); }));
+  m.addEventListener('click', e => { if (e.target === m && m.id !== 'setupModal') m.classList.add('hidden'); }));
 $('btnHelp').onclick = () => $('helpModal').classList.remove('hidden');
 $('btnSettings').onclick = async () => {
   $('settingsModal').classList.remove('hidden');
@@ -1757,6 +1864,57 @@ $('expGo').onclick = async () => {
   $('expGo').disabled = false;
 };
 
+let setupTimer = null;
+async function checkSetup() {
+  let r;
+  try { r = await api('/api/readiness'); } catch (e) { return; }
+  if (!r.all_models_ok || !r.comfy_dir || !r.server_up) {
+    $('setupModal').classList.remove('hidden');
+    renderSetup(r);
+    if (!setupTimer) setupTimer = setInterval(setupTick, 1000);
+  }
+}
+async function setupTick() {
+  if ($('setupModal').classList.contains('hidden')) { clearInterval(setupTimer); setupTimer = null; return; }
+  const st = await api('/api/setup/models/status').catch(() => null);
+  if (!st) return;
+  const r = await api('/api/readiness').catch(() => null);
+  if (r) renderSetup(r, st);
+  if (r && r.all_models_ok && r.comfy_dir && r.server_up && !st.running) {
+    $('setupModal').classList.add('hidden');
+    clearInterval(setupTimer); setupTimer = null;
+    loadRuns();
+  }
+}
+function renderSetup(r, st) {
+  const rows = r.models.map(m => {
+    const dl = st && st.files[m.name];
+    let badge = m.ok ? '<span class="chip">✓ скачан</span>'
+      : dl ? `<span class="chip one">⬇ ${dl.pct}%</span>`
+      : '<span class="chip one">отсутствует</span>';
+    return `<tr><td style="padding:5px 0">${esc(m.name)}</td><td style="text-align:right">${badge}</td></tr>`;
+  }).join('');
+  let body = `<table style="width:100%;border-collapse:collapse;font-size:13.5px">${rows}</table>`;
+  if (!r.all_models_ok || !r.comfy_dir) {
+    body += `<div class="mrow"><span class="note">21,5 ГБ с официального Hugging Face, с докачкой и проверкой SHA-256. Закрыть нельзя — это нужно для генерации.</span>
+      <button class="btn-primary" id="setupDl" ${st && st.running ? 'disabled' : ''}>${st && st.running ? 'Загрузка…' : 'Скачать модели'}</button></div>`;
+    if (st && st.running) body += `<pre id="setupLog" style="max-height:160px;overflow:auto;background:#0d1117;border:1px solid var(--border);border-radius:8px;padding:10px;font-size:12px;white-space:pre-wrap">${esc((st.lines || []).slice(-12).join('\\n'))}</pre>`;
+    if (st && st.error) body += `<div class="qstat"><span class="err">${esc(st.error)}</span></div>`;
+    $('setupTitle').textContent = 'Первоначальная настройка: модели';
+  } else if (!r.server_up) {
+    body += `<div class="mrow"><span class="note">ComfyUI не запущен. Запустим его сейчас — займёт около минуты.</span>
+      <button class="btn-primary" id="setupComfy">Запустить ComfyUI</button></div>`;
+    $('setupTitle').textContent = 'Первоначальная настройка: ComfyUI';
+  }
+  $('setupBody').innerHTML = body;
+  const dlBtn = document.getElementById('setupDl');
+  if (dlBtn) dlBtn.onclick = async () => { dlBtn.disabled = true; dlBtn.textContent = 'Загрузка…';
+    try { await api('/api/setup/models', {method:'POST'}); } catch (e) { alert(e.message); dlBtn.disabled = false; } };
+  const comfyBtn = document.getElementById('setupComfy');
+  if (comfyBtn) comfyBtn.onclick = async () => { comfyBtn.disabled = true; comfyBtn.textContent = 'Запускаем…';
+    try { await api('/api/setup/comfy', {method:'POST'}); } catch (e) { alert(e.message); comfyBtn.disabled = false; } };
+}
+checkSetup();
 loadTree(false).then(loadRuns());
 loadPresets(); loadInputs(); pollJobs();
 </script>
@@ -1765,6 +1923,10 @@ loadPresets(); loadInputs(); pollJobs();
 def main():
     app = web.Application()
     app.router.add_get('/', handle_index)
+    app.router.add_get('/api/readiness', handle_readiness)
+    app.router.add_post('/api/setup/models', handle_setup_models)
+    app.router.add_get('/api/setup/models/status', handle_setup_models_status)
+    app.router.add_post('/api/setup/comfy', handle_setup_comfy)
     app.router.add_get('/api/tree', handle_tree)
     app.router.add_post('/api/projects', handle_project_create)
     app.router.add_post('/api/project-delete', handle_project_delete)
