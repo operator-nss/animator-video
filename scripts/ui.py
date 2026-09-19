@@ -632,7 +632,7 @@ img.wide { width:420px; border-radius:6px;
     <div class="form-row">
       <div class="slider">
         <div class="srow"><span class="sname">длительность</span><span class="sval" id="lengthVal">4.0 с · 97 кадров</span></div>
-        <input type="range" id="lengthSel" min="9" max="121" step="4" value="97">
+        <input type="range" id="lengthSel" min="13" max="121" step="12" value="97">
       </div>
       <div class="slider">
         <div class="srow"><span class="sname">fps видео</span><span class="sval" id="fpsVal">24</span></div>
