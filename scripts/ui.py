@@ -843,7 +843,6 @@ img.wide { width:420px; border-radius:6px;
   <h2 id="projTitle"></h2>
   <span class="note" id="genTarget"></span>
   <span style="flex:1"></span>
-  <button class="btn-ghost" id="chatAdd2">＋ Новый чат</button>
 </section>
 
 <section class="top">
@@ -1206,7 +1205,6 @@ $('projAdd').onclick = async () => {
   curProject = proj.id; curChat = null; viewAllChats = false;
   await loadTree(); loadRuns();
 };
-$('chatAdd2').onclick = () => $('chatAdd3').click();
 $('chatAdd3').onclick = async () => {
   const proj = tree.projects.find(p => p.id === curProject);
   if (!proj) return;
