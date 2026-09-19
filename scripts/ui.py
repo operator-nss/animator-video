@@ -256,7 +256,8 @@ async def track_job(job_id, prompt_id, run_name, client_id):
         await session.close()
 
 async def handle_index(request):
-    return web.Response(text=PAGE, content_type='text/html', charset='utf-8')
+    return web.Response(text=PAGE, content_type='text/html', charset='utf-8',
+                         headers={'Cache-Control': 'no-store, max-age=0'})
 
 async def handle_tree(request):
     data = load_projects()
