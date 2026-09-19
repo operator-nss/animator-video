@@ -1177,7 +1177,7 @@ function renderChats() {
       <span class="ctime">${latest ? esc(fmtWhen(latest.modified)) : ''}</span>
     </div>`;
   }).join('');
-  if (!html) html = `<div class="empty2"><b>В этом проекте пока нет чатов</b>Создайте первый чат<button class="emptybtn" data-act="newchat">Создать чат</button></div>`;
+  if (!html) html = `<div class="empty2"><b>В этом проекте пока нет чатов</b></div>`;
   $('chatList').innerHTML = html;
   $('chatList').querySelectorAll('[data-act="newchat"]').forEach(b => b.onclick = () => $('chatAdd3').click());
 }
