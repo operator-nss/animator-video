@@ -868,8 +868,15 @@ function bindRange(el, badge, fmt) {
   upd();
 }
 function setRange(id, v) { const el = $(id); el.value = v; el.dispatchEvent(new Event('input')); }
-bindRange($('lengthSel'), $('lengthVal'), v => v + ' кадров · ' + (v / 24).toFixed(2) + ' с');
+bindRange($('lengthSel'), null, null);
 bindRange($('fpsSel'), $('fpsVal'), v => String(v));
+function updLen() {
+  const v = +$('lengthSel').value, f = +$('fpsSel').value;
+  $('lengthVal').textContent = v + ' кадров · ' + (v / f).toFixed(2) + ' с при ' + f + ' fps';
+}
+$('lengthSel').addEventListener('input', updLen);
+$('fpsSel').addEventListener('input', updLen);
+updLen();
 bindRange($('expStart'), $('expStartVal'), v => 'от ' + v);
 bindRange($('expEnd'), $('expEndVal'), v => 'до ' + v);
 bindRange($('expStride'), $('expStrideVal'), v => 'шаг ' + v + ' · ' + (24 / v).toFixed(0) + ' fps');
