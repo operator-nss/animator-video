@@ -317,6 +317,16 @@ async def handle_rename(request):
     save_projects(data)
     return web.json_response({'ok': True})
 
+async def handle_chat_delete(request):
+    body = await request.json()
+    data = load_projects()
+    proj, chat = find_chat(data, body.get('project'), body.get('chat'))
+    if not chat:
+        raise web.HTTPNotFound(text='Чат не найден')
+    proj['chats'] = [c for c in proj.get('chats', []) if c['id'] != chat['id']]
+    save_projects(data)
+    return web.json_response({'ok': True})
+
 async def handle_inputs(request):
     files = sorted((ROOT/'inputs').glob('*.png'))
     return web.json_response([f.name for f in files])
@@ -1156,6 +1166,7 @@ function renderProjects() {
 }
 
 function renderChats() {
+  document.querySelectorAll('.pmenu.open').forEach(m => m.remove());
   const proj = tree.projects.find(p => p.id === curProject);
   const btn = $('chatAdd3');
   btn.disabled = !proj;
@@ -1175,11 +1186,47 @@ function renderChats() {
         <span class="cprev">${esc(prev)}</span>
       </span>
       <span class="ctime">${latest ? esc(fmtWhen(latest.modified)) : ''}</span>
+      <button class="pdots" data-cmenu="${esc(c.id)}" aria-label="Меню чата ${esc(c.name)}" title="Действия">${SVG_DOTS}</button>
     </div>`;
   }).join('');
   if (!html) html = `<div class="empty2"><b>В этом проекте пока нет чатов</b></div>`;
   $('chatList').innerHTML = html;
   $('chatList').querySelectorAll('[data-act="newchat"]').forEach(b => b.onclick = () => $('chatAdd3').click());
+  $('chatList').querySelectorAll('.pdots[data-cmenu]').forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    document.querySelectorAll('.pmenu.open').forEach(m => m.remove());
+    const cid = b.dataset.cmenu;
+    const proj = tree.projects.find(x => x.id === curProject);
+    const chat = proj && proj.chats.find(c => c.id === cid);
+    if (!chat) return;
+    const menu = document.createElement('div');
+    menu.className = 'pmenu open';
+    menu.innerHTML = '<button data-a="rename">✏️ Переименовать</button><button data-a="del">🗑 Удалить</button>';
+    document.body.appendChild(menu);
+    const r = b.getBoundingClientRect();
+    const mw = 180, mh = menu.offsetHeight || 92;
+    let left = Math.max(8, r.right - mw), top = r.bottom + 6;
+    if (top + mh > window.innerHeight - 8) top = Math.max(8, r.top - mh - 6);
+    menu.style.left = left + 'px'; menu.style.top = top + 'px';
+    menu.querySelector('[data-a="rename"]').onclick = async ev => {
+      ev.stopPropagation(); menu.remove();
+      const name = await askName('Переименовать чат', chat.name);
+      if (name && name !== chat.name) {
+        await api('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({kind: 'chat', project: proj.id, chat: cid, name})});
+      }
+      await loadTree(); loadRuns();
+    };
+    menu.querySelector('[data-a="del"]').onclick = async ev => {
+      ev.stopPropagation(); menu.remove();
+      if (!confirm('Удалить чат «' + chat.name + '»? Файлы генераций останутся — прогоны будут видны в «Без проекта».')) return;
+      await api('/api/chat-delete', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({project: proj.id, chat: cid})});
+      if (curChat === cid) curChat = proj.chats.length ? proj.chats[0].id : null;
+      localStorage.setItem('chat', curChat || '');
+      await loadTree(); loadRuns();
+    };
+  });
 }
 
 function renderNav() {
@@ -1217,7 +1264,7 @@ $('projList').addEventListener('click', async e => {
 $('projList').addEventListener('keydown', e => rowActivate(e));
 $('chatList').addEventListener('click', e => {
   const row = e.target.closest('.citem2');
-  if (!row) return;
+  if (!row || e.target.closest('.pdots')) return;
   curProject = row.dataset.p; curChat = row.dataset.c; viewAllChats = false;
   localStorage.setItem('proj', curProject); localStorage.setItem('chat', curChat);
   renderNav(); loadRuns();
@@ -1301,7 +1348,8 @@ function renderRuns() {
     }
   }
   if (viewAllChats) {
-    const un = lastRuns.filter(r => !r.project || !r.chat);
+    const un = lastRuns.filter(r => !r.project || !r.chat ||
+      !tree.projects.some(p => p.id === r.project && p.chats.some(c => c.id === r.chat)));
     if (un.length) html += `<div class="projlabel">Без проекта</div><div class="chatsec"><div class="chatrow">${un.map(runCard).join('')}</div></div>`;
   }
   $('resGrid').innerHTML = html || '<div class="empty">Создайте проект и чат, затем сгенерируйте первую анимацию</div>';
@@ -1471,6 +1519,7 @@ def main():
     app.router.add_get('/api/tree', handle_tree)
     app.router.add_post('/api/projects', handle_project_create)
     app.router.add_post('/api/project-delete', handle_project_delete)
+    app.router.add_post('/api/chat-delete', handle_chat_delete)
     app.router.add_post('/api/chats', handle_chat_create)
     app.router.add_post('/api/rename', handle_rename)
     app.router.add_get('/api/inputs', handle_inputs)
