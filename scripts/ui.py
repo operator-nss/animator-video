@@ -569,7 +569,7 @@ body { font-family: Inter, 'SF Pro Display', 'SF Pro Text', 'Segoe UI', system-u
   display:flex; align-items:center; justify-content:center; color:#8192B4; }
 .archrow .atext { flex:1; font-size:19px; color:#91A1C1; }
 .sdiv { height:1px; background:#253147; margin:12px 0 14px; flex:none; }
-.side-head2 { display:flex; align-items:center; gap:12px; min-height:52px; flex:none; }
+.side-head2 { display:flex; align-items:center; gap:12px; min-height:52px; flex:none; margin-bottom:10px; }
 .side-title2 { font-size:22px; font-weight:700; color:#F3F6FC; letter-spacing:-.01em; }
 .addbtn2 { width:46px; height:46px; border-radius:13px; border:1px solid #32405A; cursor:pointer;
   display:flex; align-items:center; justify-content:center; color:#F3F6FC;
