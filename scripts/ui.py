@@ -525,34 +525,90 @@ body { margin:0; background:var(--bg); color:var(--text);
   font-family:"Segoe UI",system-ui,sans-serif; font-size:14px; }
 .wrap { flex:1; min-width:0; }
 .shell { display:flex; gap:18px; max-width:1500px; margin:0 auto; padding:20px 24px 48px; align-items:flex-start; }
-.side { width:250px; flex:none; background:var(--panel); border:1px solid var(--border); border-radius:12px;
-  padding:12px; position:sticky; top:20px; max-height:calc(100vh - 40px); overflow:auto;
-  display:flex; flex-direction:column; }
-.side-list { flex:1; }
-.side-foot { border-top:1px solid var(--border); margin-top:8px; padding-top:8px; }
-.apitem { display:flex; align-items:center; gap:8px; padding:8px 10px; border-radius:8px; cursor:pointer;
-  color:var(--muted); font-size:13px; font-weight:600; }
-.apitem:hover { background:var(--panel2); color:var(--text); }
-.apitem.active { background:#16233c; box-shadow:inset 0 0 0 1px var(--accent); color:var(--text); }
-.side-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; }
-.side-title { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.5px; }
-.icobtn { width:30px; height:30px; background:var(--panel2); border:1px solid var(--border);
-  border-radius:8px; color:var(--text); font-size:14px; }
-.icobtn:hover { border-color:var(--accent); }
-.pitem { display:flex; align-items:center; gap:6px; padding:8px 10px; border-radius:8px; cursor:pointer; }
-.pitem:hover { background:var(--panel2); }
-.pitem.active { background:#16233c; box-shadow:inset 0 0 0 1px var(--accent); }
-.pname { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:13.5px; }
-.pedit, .padd { visibility:hidden; background:none; border:none; font-size:12px; cursor:pointer; opacity:.8; padding:0 2px; }
-.pitem:hover .pedit, .pitem:hover .padd { visibility:visible; }
-.chats { padding-left:14px; }
-.citem { display:flex; align-items:center; gap:6px; padding:6px 10px; border-radius:8px; cursor:pointer;
-  color:var(--muted); font-size:13px; }
-.citem:hover { background:var(--panel2); color:var(--text); }
-.citem.active { background:#16233c; box-shadow:inset 0 0 0 1px var(--accent); color:var(--text); }
-.cname { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.cedit { visibility:hidden; background:none; border:none; font-size:11px; cursor:pointer; opacity:.8; }
-.citem:hover .cedit, .citem.active .cedit { visibility:visible; }
+body { font-family: Inter, 'SF Pro Display', 'SF Pro Text', 'Segoe UI', system-ui, sans-serif; }
+.side { width:438px; flex:none; display:flex; flex-direction:column; overflow:hidden;
+  height:calc(100vh - 28px); position:sticky; top:14px;
+  border-radius:23px; border:1px solid #223047; padding:0 20px;
+  background:linear-gradient(180deg, #121B29 0%, #0F1622 30%, #0D141F 100%);
+  box-shadow:0 18px 50px rgba(0,0,0,.20), inset 0 1px 0 rgba(255,255,255,.02); }
+@media (max-width: 1500px) { .side { width:360px; } }
+.side-head { display:flex; align-items:center; justify-content:space-between; min-height:62px; flex:none; }
+.side-title { font-size:28px; font-weight:700; color:#F3F6FC; letter-spacing:-.02em; }
+.addbtn { width:48px; height:48px; border-radius:14px; border:none; cursor:pointer;
+  display:flex; align-items:center; justify-content:center; color:#fff;
+  background:linear-gradient(180deg, #4B91FF 0%, #1767ED 100%); transition:transform 100ms ease, filter 140ms ease; }
+.addbtn:hover { filter:brightness(1.08); }
+.addbtn:active { transform:scale(.97); }
+.addbtn:focus-visible, .addbtn2:focus-visible { outline:2px solid #4A91FF; outline-offset:2px; }
+.psearch { display:flex; align-items:center; gap:10px; height:54px; border-radius:15px;
+  background:#182131; border:1px solid #32405A; margin:12px 0 16px; padding:0 14px; flex:none;
+  transition:border-color 140ms ease, box-shadow 140ms ease; }
+.psearch:focus-within { border-color:#397FEA; box-shadow:0 0 0 3px rgba(47,128,255,.12); }
+.psearch svg { flex:none; color:#8192B4; }
+.psearch input { flex:1; background:none; border:none; outline:none; color:#F3F6FC;
+  font:inherit; font-size:17px; }
+.psearch input::placeholder { color:#8192B4; font-size:17px; }
+.plist { overflow-y:auto; max-height:42%; flex:none; padding:2px 0 4px; }
+.pitem2 { display:flex; align-items:center; gap:18px; padding:14px; border-radius:14px; cursor:pointer;
+  min-height:86px; border:1px solid transparent; transition:background-color 140ms ease, border-color 140ms ease; }
+.pitem2:hover { background:rgba(255,255,255,.025); }
+.pitem2.sel { background:linear-gradient(90deg, #142747 0%, #1B3764 100%);
+  border-color:#2F80FF; box-shadow:inset 0 0 24px rgba(47,128,255,.08); }
+.pico { width:62px; height:62px; border-radius:15px; flex:none; display:flex; align-items:center;
+  justify-content:center; font-size:30px; }
+.pmid { flex:1; min-width:0; }
+.pname { font-size:20px; font-weight:600; color:#F3F6FC; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.pcount { font-size:16px; font-weight:400; color:#91A1C1; margin-top:4px; }
+.pdots { width:40px; height:40px; flex:none; border:none; background:none; color:#91A1C1; cursor:pointer;
+  display:flex; align-items:center; justify-content:center; border-radius:10px; position:relative; }
+.pdots:hover { background:rgba(255,255,255,.05); color:#F3F6FC; }
+.archrow { display:flex; align-items:center; gap:16px; min-height:62px; padding:8px 14px;
+  border-radius:14px; cursor:pointer; color:#91A1C1; transition:background-color 140ms ease; }
+.archrow:hover { background:rgba(255,255,255,.025); }
+.archico { width:44px; height:44px; border-radius:12px; flex:none; background:rgba(255,255,255,.04);
+  display:flex; align-items:center; justify-content:center; color:#8192B4; }
+.archrow .atext { flex:1; font-size:19px; color:#91A1C1; }
+.sdiv { height:1px; background:#253147; margin:12px 0 14px; flex:none; }
+.side-head2 { display:flex; align-items:center; justify-content:space-between; min-height:52px; flex:none; }
+.side-title2 { font-size:22px; font-weight:700; color:#F3F6FC; letter-spacing:-.01em; }
+.addbtn2 { width:46px; height:46px; border-radius:13px; border:1px solid #32405A; cursor:pointer;
+  display:flex; align-items:center; justify-content:center; color:#F3F6FC;
+  background:linear-gradient(180deg, #26344C 0%, #182338 100%); transition:filter 140ms ease, transform 100ms ease; }
+.addbtn2:hover:not(:disabled) { filter:brightness(1.15); }
+.addbtn2:active:not(:disabled) { transform:scale(.97); }
+.addbtn2:disabled { opacity:.4; cursor:default; }
+.clist { flex:1; min-height:0; overflow-y:auto; padding:2px 0 6px; }
+.citem2 { display:flex; align-items:center; gap:14px; padding:14px; border-radius:14px; cursor:pointer;
+  min-height:80px; border:1px solid transparent; border-bottom:1px solid rgba(120,145,185,.08);
+  transition:background-color 140ms ease, border-color 140ms ease; }
+.citem2:hover { background:rgba(255,255,255,.025); }
+.citem2.sel { background:linear-gradient(90deg, #142747 0%, #1B3764 100%);
+  border-color:#2F80FF; border-bottom-color:#2F80FF; box-shadow:inset 0 0 24px rgba(47,128,255,.08); }
+.cico { width:50px; height:50px; border-radius:14px; flex:none; display:flex; align-items:center;
+  justify-content:center; color:#91A1C1; }
+.citem2.sel .cico { background:#0E1E38; color:#CFE0FF; }
+.cmid { flex:1; min-width:0; }
+.cname2 { font-size:18px; font-weight:600; color:#F3F6FC; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.cprev { font-size:15px; color:#91A1C1; margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ctime { font-size:14.5px; color:#91A1C1; flex:none; font-variant-numeric:tabular-nums; align-self:flex-start; margin-top:6px; }
+.side-foot { flex:none; border-top:1px solid #253147; padding:10px 0 12px; }
+.allbtn { width:100%; background:none; border:1px solid transparent; color:#91A1C1; font-size:14px;
+  padding:10px 12px; border-radius:10px; cursor:pointer; transition:background-color 140ms ease, color 140ms ease; }
+.allbtn:hover { background:rgba(255,255,255,.04); color:#F3F6FC; }
+.allbtn.active { background:#16233c; border-color:#2F80FF; color:#F3F6FC; }
+.empty2 { padding:18px 14px; color:#91A1C1; font-size:15px; }
+.empty2 b { display:block; color:#F3F6FC; font-size:17px; margin-bottom:4px; }
+.emptybtn { margin-top:10px; background:linear-gradient(180deg, #26344C, #182338); border:1px solid #32405A;
+  color:#F3F6FC; border-radius:10px; padding:9px 14px; cursor:pointer; font-size:14px; }
+.plist::-webkit-scrollbar, .clist::-webkit-scrollbar { width:8px; }
+.plist::-webkit-scrollbar-thumb, .clist::-webkit-scrollbar-thumb { background:#223047; border-radius:4px; }
+.plist::-webkit-scrollbar-track, .clist::-webkit-scrollbar-track { background:transparent; }
+.pmenu { position:absolute; right:0; top:42px; background:#182131; border:1px solid #32405A; border-radius:10px;
+  min-width:170px; z-index:40; box-shadow:0 12px 32px rgba(0,0,0,.35); display:none; text-align:left; }
+.pmenu.open { display:block; }
+.pmenu button { display:block; width:100%; background:none; border:none; color:#F3F6FC; font-size:14px;
+  padding:10px 14px; cursor:pointer; }
+.pmenu button:hover { background:#223047; }
 .proj-head { display:flex; align-items:center; gap:12px; margin-bottom:14px; flex-wrap:wrap; }
 .proj-head h2 { margin:0; font-size:17px; }
 .chatsec { margin-bottom:20px; }
@@ -740,12 +796,31 @@ img.wide { width:420px; border-radius:6px;
 <div class="shell">
 <aside class="side">
   <div class="side-head">
-    <span class="side-title">Проекты</span>
-    <button class="icobtn" id="projAdd" title="Новый проект">＋</button>
+    <div class="side-title">Проекты</div>
+    <button class="addbtn" id="projAdd" aria-label="Создать проект" title="Создать проект">
+      <svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+    </button>
   </div>
-  <div class="side-list" id="projList"></div>
+  <div class="psearch">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+    <input id="projSearch" placeholder="Поиск проектов…" aria-label="Поиск проектов">
+  </div>
+  <div class="plist" id="projList"></div>
+  <div class="archrow" id="archRow" title="Архив">
+    <span class="archico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9M10 13h4"/></svg></span>
+    <span class="atext">Архив</span>
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 18l6-6-6-6"/></svg>
+  </div>
+  <div class="sdiv"></div>
+  <div class="side-head2">
+    <div class="side-title2">Чаты</div>
+    <button class="addbtn2" id="chatAdd3" aria-label="Новый чат" title="Новый чат">
+      <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+    </button>
+  </div>
+  <div class="clist" id="chatList"></div>
   <div class="side-foot">
-    <div class="apitem" id="allProjects">📋 ВСЕ ПРОЕКТЫ</div>
+    <button class="allbtn" id="allProjects">📋 Показать все проекты</button>
   </div>
 </aside>
 <main class="wrap">
@@ -987,23 +1062,104 @@ async function loadTree(keepSelection = true) {
   localStorage.setItem('chat', curChat || '');
 }
 
-function renderNav() {
-  $('projList').innerHTML = tree.projects.map(p => `
-    <div class="pgroup" data-p="${esc(p.id)}">
-      <div class="pitem${!viewAllChats && p.id === curProject ? ' active' : ''}" data-p="${esc(p.id)}" title="${esc(p.name)}">
+const PROJ_COLORS = ['#2F80FF', '#8B5CF6', '#C2410C', '#047857', '#BE185D', '#0E7490'];
+const PROJ_EMOJI = ['🏠', '🎮', '🚀', '🖥', '📁', '🎯', '🧪', '🎨'];
+function projColor(id) { let h = 0; for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return h; }
+function chatWord(n) {
+  if (n % 100 >= 11 && n % 100 <= 14) return 'чатов';
+  if (n % 10 === 1) return 'чат';
+  if (n % 10 >= 2 && n % 10 <= 4) return 'чата';
+  return 'чатов';
+}
+function fmtWhen(iso) {
+  const [d, t] = iso.split(' ');
+  const dt = new Date(d + 'T' + t);
+  const now = new Date();
+  const mid = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (dt.getTime() >= mid) return t;
+  if (dt.getTime() >= mid - 86400000) return 'Вчера';
+  const months = ['янв.', 'февр.', 'мар.', 'апр.', 'мая', 'июн.', 'июл.', 'авг.', 'сент.', 'окт.', 'нояб.', 'дек.'];
+  const s = dt.getDate() + ' ' + months[dt.getMonth()];
+  return dt.getFullYear() === now.getFullYear() ? s : s + ' ' + dt.getFullYear();
+}
+const SVG_DOTS = '<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="12" cy="19" r="1.7"/></svg>';
+const SVG_MSG = '<svg width="29" height="29" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>';
+let projFilter = '';
+
+function renderProjects() {
+  const q = projFilter.trim().toLowerCase();
+  const list = q ? tree.projects.filter(p => p.name.toLowerCase().includes(q)) : tree.projects;
+  let html = list.map(p => {
+    const h = projColor(p.id);
+    const sel = !viewAllChats && p.id === curProject;
+    return `
+    <div class="pitem2${sel ? ' sel' : ''}" data-p="${esc(p.id)}" role="button" tabindex="0"
+         aria-label="Выбрать проект ${esc(p.name)}" ${sel ? 'aria-current="true"' : ''}>
+      <span class="pico" style="background:${PROJ_COLORS[h % PROJ_COLORS.length]}22;border:1px solid ${PROJ_COLORS[h % PROJ_COLORS.length]}55">${PROJ_EMOJI[h % PROJ_EMOJI.length]}</span>
+      <span class="pmid">
         <span class="pname">${esc(p.name)}</span>
-        <button class="padd" title="Добавить чат">＋</button>
-        <button class="pedit" title="Переименовать проект">✏️</button>
-      </div>
-      ${!viewAllChats && p.id === curProject ? `<div class="chats">` + p.chats.map(c => `
-        <div class="citem${c.id === curChat ? ' active' : ''}" data-c="${esc(c.id)}" data-p="${esc(p.id)}" title="${esc(c.name)}">
-          <span class="cname">${esc(c.name)}</span>
-          <button class="cedit" title="Переименовать чат">✏️</button>
-        </div>`).join('') + `</div>` : ''}
-    </div>`).join('') || '<div class="note" style="padding:8px 10px">Проектов нет — создайте первый</div>';
-  $('allProjects').classList.toggle('active', viewAllChats);
+        <span class="pcount">${p.chats.length} ${chatWord(p.chats.length)}</span>
+      </span>
+      <button class="pdots" data-menu="${esc(p.id)}" aria-label="Меню проекта ${esc(p.name)}" title="Действия">${SVG_DOTS}</button>
+    </div>`;
+  }).join('');
+  if (!html) html = `<div class="empty2">${q ? 'Ничего не найдено' : '<b>Проектов пока нет</b>Создайте первый проект<button class="emptybtn" data-act="newproj">Создать проект</button>'}</div>`;
+  $('projList').innerHTML = html;
+  $('projList').querySelectorAll('.pdots[data-menu]').forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    document.querySelectorAll('.pmenu.open').forEach(m => m.remove());
+    const menu = document.createElement('div');
+    menu.className = 'pmenu open';
+    menu.innerHTML = '<button data-a="rename">✏️ Переименовать</button>';
+    b.appendChild(menu);
+    menu.querySelector('[data-a="rename"]').onclick = async ev => {
+      ev.stopPropagation();
+      menu.remove();
+      const proj = tree.projects.find(x => x.id === b.dataset.menu);
+      const name = await askName('Переименовать проект', proj ? proj.name : '');
+      if (name && proj && name !== proj.name) {
+        await api('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({kind: 'project', project: proj.id, name})});
+      }
+      await loadTree(); loadRuns();
+    };
+  });
+  $('projList').querySelectorAll('[data-act="newproj"]').forEach(b => b.onclick = () => $('projAdd').click());
+}
+
+function renderChats() {
+  const proj = tree.projects.find(p => p.id === curProject);
+  const btn = $('chatAdd3');
+  btn.disabled = !proj;
+  btn.title = proj ? 'Новый чат' : 'Сначала выберите проект';
+  if (!proj) { $('chatList').innerHTML = '<div class="empty2"><b>Проект не выбран</b>Выберите проект выше, чтобы увидеть его чаты</div>'; return; }
+  let html = proj.chats.map(c => {
+    const runs = lastRuns.filter(r => r.project === proj.id && r.chat === c.id);
+    const latest = runs[0];
+    const sel = !viewAllChats && c.id === curChat;
+    const prev = latest ? ((PRESET_RU[latest.preset] || 'анимация') + ' · всего ' + runs.length) : 'нет генераций';
+    return `
+    <div class="citem2${sel ? ' sel' : ''}" data-c="${esc(c.id)}" data-p="${esc(proj.id)}" role="button" tabindex="0"
+         aria-label="Открыть чат ${esc(c.name)}" ${sel ? 'aria-current="true"' : ''}>
+      <span class="cico">${SVG_MSG}</span>
+      <span class="cmid">
+        <span class="cname2">${esc(c.name)}</span>
+        <span class="cprev">${esc(prev)}</span>
+      </span>
+      <span class="ctime">${latest ? esc(fmtWhen(latest.modified)) : ''}</span>
+    </div>`;
+  }).join('');
+  if (!html) html = `<div class="empty2"><b>В этом проекте пока нет чатов</b>Создайте первый чат<button class="emptybtn" data-act="newchat">Создать чат</button></div>`;
+  $('chatList').innerHTML = html;
+  $('chatList').querySelectorAll('[data-act="newchat"]').forEach(b => b.onclick = () => $('chatAdd3').click());
+}
+
+function renderNav() {
+  renderProjects();
+  renderChats();
   const proj = tree.projects.find(p => p.id === curProject);
   const chat = proj && proj.chats.find(c => c.id === curChat);
+  $('allProjects').classList.toggle('active', viewAllChats);
   $('projTitle').textContent = viewAllChats ? 'Все проекты' : (proj ? proj.name : '');
   $('genTarget').innerHTML = (!viewAllChats && chat) ? 'генерация → <b>' + esc(chat.name) + '</b>' : '';
 }
@@ -1014,58 +1170,46 @@ $('projAdd').onclick = async () => {
   const proj = await api('/api/projects', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name})});
   curProject = proj.id; curChat = null; await loadTree(); loadRuns();
 };
+$('projSearch').addEventListener('input', () => { projFilter = $('projSearch').value; renderProjects(); });
+function rowActivate(e) {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  e.preventDefault(); e.currentTarget.click();
+}
 $('projList').addEventListener('click', async e => {
-  const citem = e.target.closest('.citem');
-  if (citem) {
-    const proj = tree.projects.find(x => x.id === citem.dataset.p);
-    if (e.target.closest('.cedit')) {
-      const chat = proj && proj.chats.find(c => c.id === citem.dataset.c);
-      const name = await askName('Переименовать чат', chat ? chat.name : '');
-      if (name && chat && name !== chat.name) {
-        await api('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'},
-          body: JSON.stringify({kind: 'chat', project: proj.id, chat: chat.id, name})});
-      }
-      await loadTree(); return;
-    }
-    curProject = citem.dataset.p; curChat = citem.dataset.c; viewAllChats = false;
-    localStorage.setItem('proj', curProject); localStorage.setItem('chat', curChat);
-    renderNav(); loadRuns();
-    const sec = document.querySelector('.chatsec[data-chat="' + curChat + '"]');
-    if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    return;
-  }
-  const pitem = e.target.closest('.pitem');
-  if (!pitem) return;
-  const proj = tree.projects.find(x => x.id === pitem.dataset.p);
-  if (e.target.closest('.padd')) {
-    const name = await askName('Новый чат в «' + (proj ? proj.name : '') + '»', '');
-    if (name && proj) {
-      const chat = await api('/api/chats', {method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({project: proj.id, name})});
-      curProject = proj.id; curChat = chat.id; viewAllChats = false;
-      await loadTree(); loadRuns();
-    }
-    return;
-  }
-  if (e.target.closest('.pedit')) {
-    const name = await askName('Переименовать проект', proj ? proj.name : '');
-    if (name && proj && name !== proj.name) {
-      await api('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({kind: 'project', project: proj.id, name})});
-    }
-    await loadTree(); renderNav(); return;
-  }
-  curProject = pitem.dataset.p; viewAllChats = false;
+  const row = e.target.closest('.pitem2');
+  if (!row || e.target.closest('.pdots')) return;
+  const proj = tree.projects.find(x => x.id === row.dataset.p);
+  curProject = row.dataset.p; viewAllChats = false;
   const chats = proj ? proj.chats : [];
   if (!chats.some(c => c.id === curChat)) curChat = chats.length ? chats[0].id : null;
   localStorage.setItem('proj', curProject);
   localStorage.setItem('chat', curChat || '');
   await loadTree(); loadRuns();
 });
-$('allProjects').onclick = () => { viewAllChats = true; renderNav(); loadRuns(); };
-$('chatAdd2').onclick = async () => {
+$('projList').addEventListener('keydown', e => rowActivate(e));
+$('chatList').addEventListener('click', e => {
+  const row = e.target.closest('.citem2');
+  if (!row) return;
+  curProject = row.dataset.p; curChat = row.dataset.c; viewAllChats = false;
+  localStorage.setItem('proj', curProject); localStorage.setItem('chat', curChat);
+  renderNav(); loadRuns();
+  const sec = document.querySelector('.chatsec[data-chat="' + curChat + '"]');
+  if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+});
+$('chatList').addEventListener('keydown', e => rowActivate(e));
+$('archRow').onclick = () => alert('Архив пока пуст');
+$('allProjects').onclick = () => { viewAllChats = !viewAllChats; renderNav(); loadRuns(); };
+$('projAdd').onclick = async () => {
+  const name = await askName('Новый проект', '');
+  if (!name) return;
+  const proj = await api('/api/projects', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name})});
+  curProject = proj.id; curChat = null; viewAllChats = false;
+  await loadTree(); loadRuns();
+};
+$('chatAdd2').onclick = () => $('chatAdd3').click();
+$('chatAdd3').onclick = async () => {
   const proj = tree.projects.find(p => p.id === curProject);
-  if (!proj) return alert('Сначала создайте проект');
+  if (!proj) return;
   const name = await askName('Новый чат в «' + proj.name + '»', '');
   if (!name) return;
   const chat = await api('/api/chats', {method:'POST', headers:{'Content-Type':'application/json'},
@@ -1073,199 +1217,9 @@ $('chatAdd2').onclick = async () => {
   curChat = chat.id;
   await loadTree(); loadRuns();
 };
-
-async function loadInputs() {
-  const names = await api('/api/inputs');
-  $('existing').innerHTML = '<option value="">…или выбрать из готовых в inputs</option>' +
-    names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
-}
-async function loadPresets() {
-  const list = await api('/api/presets');
-  oneshotIds = new Set(list.filter(p => p.oneshot).map(p => p.id));
-  $('presets').innerHTML = list.map(p => `
-    <button class="preset${p.id === preset ? ' active' : ''}" data-preset="${esc(p.id)}">
-      <span class="ic">${PRESET_ICON[p.id] || '🎬'} ${p.oneshot ? '<span class="once">1×</span>' : ''}</span>
-      <span>${PRESET_RU[p.id] || p.id}</span>
-      <small>${PRESET_DESC[p.id] || ''}</small>
-    </button>`).join('');
-  $('presets').querySelectorAll('.preset').forEach(b => b.onclick = () => {
-    preset = b.dataset.preset;
-    $('presets').querySelectorAll('.preset').forEach(x => x.classList.toggle('active', x === b));
-  });
-}
-function presetChip(p, cls) {
-  const one = oneshotIds.has(p);
-  return `<span class="chip${one ? ' one' : ''}${cls ? ' ' + cls : ''}">${PRESET_ICON[p] || '🎬'} ${PRESET_RU[p] || p}</span>`;
-}
-
-function setImage(name) {
-  currentImage = name;
-  if (name) {
-    $('charImg').src = fileUrl('inputs/' + name);
-    $('charImg').classList.remove('hidden');
-    $('charClear').classList.remove('hidden');
-    $('dropHint').classList.add('hidden');
-  } else {
-    $('charImg').classList.add('hidden');
-    $('charClear').classList.add('hidden');
-    $('dropHint').classList.remove('hidden');
-    $('existing').value = '';
-  }
-  $('go').disabled = !currentImage;
-}
-$('drop').onclick = e => { if (e.target.id !== 'charClear') $('file').click(); };
-$('btnReplace').onclick = () => $('file').click();
-$('charClear').onclick = e => { e.stopPropagation(); setImage(null); };
-$('file').onchange = e => e.target.files[0] && upload(e.target.files[0]);
-$('drop').ondragover = e => { e.preventDefault(); $('drop').classList.add('hover'); };
-$('drop').ondragleave = () => $('drop').classList.remove('hover');
-$('drop').ondrop = e => { e.preventDefault(); $('drop').classList.remove('hover'); upload(e.dataTransfer.files[0]); };
-$('existing').onchange = () => setImage($('existing').value || null);
-
-async function upload(file) {
-  if (!file.name.toLowerCase().endsWith('.png')) { alert('Нужен PNG'); return; }
-  const fd = new FormData(); fd.append('file', file);
-  try {
-    const info = await api('/api/upload', { method: 'POST', body: fd });
-    setImage(info.name);
-    loadInputs().then(() => $('existing').value = info.name);
-  } catch (e) { alert('Ошибка загрузки: ' + e.message); }
-}
-
-$('dice').onclick = () => { $('seed').value = Math.floor(Math.random() * 1e8); };
-function syncSeed() {
-  const rnd = $('seedRnd').checked;
-  $('seed').disabled = rnd;
-  $('dice').disabled = rnd;
-}
-$('seedRnd').onchange = syncSeed;
-syncSeed();
-let bgVal = 'green';
-$('bgSeg').querySelectorAll('button').forEach(b => b.onclick = () => {
-  bgVal = b.dataset.bg;
-  $('bgSeg').querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b));
+document.addEventListener('click', e => {
+  if (!e.target.closest('.pdots')) document.querySelectorAll('.pmenu.open').forEach(m => m.remove());
 });
-function bindRange(el, badge, fmt) {
-  const upd = () => {
-    const pct = (el.value - el.min) / Math.max(el.max - el.min, 1) * 100;
-    el.style.setProperty('--fill', pct + '%');
-    if (badge) badge.textContent = fmt(+el.value);
-  };
-  el.addEventListener('input', upd);
-  upd();
-}
-function setRange(id, v) { const el = $(id); el.value = v; el.dispatchEvent(new Event('input')); }
-bindRange($('lengthSel'), null, null);
-function durFrames() { return +$('lengthSel').value * 24 + 1; }
-function updLen() {
-  const d = +$('lengthSel').value, frames = durFrames();
-  $('lengthVal').textContent = d + ' с · ' + frames + ' кадров · ' + (frames / d).toFixed(2) + ' fps';
-}
-$('lengthSel').addEventListener('input', updLen);
-updLen();
-bindRange($('expStart'), $('expStartVal'), v => 'от ' + v);
-bindRange($('expEnd'), $('expEndVal'), v => 'до ' + v);
-bindRange($('expStride'), $('expStrideVal'), v => 'шаг ' + v + ' · ' + (24 / v).toFixed(0) + ' fps');
-$('outDir').value = localStorage.getItem('outDir') || 'outputs';
-$('pickDir').onclick = async () => {
-  $('pickDir').disabled = true;
-  $('pickDir').textContent = '⏳';
-  try {
-    const r = await api('/api/pick-folder', { method: 'POST' });
-    if (r.path) { $('outDir').value = r.path; localStorage.setItem('outDir', r.path); }
-  } catch (e) { alert('Не удалось открыть диалог: ' + e.message); }
-  $('pickDir').disabled = false;
-  $('pickDir').textContent = '📂';
-};
-$('go').onclick = async () => {
-  if (!currentImage) return;
-  $('go').disabled = true;
-  const outdir = $('outDir').value.trim() || 'outputs';
-  localStorage.setItem('outDir', outdir);
-  try {
-    const res = await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ image: currentImage, project: curProject, chat: curChat,
-                             seed: $('seedRnd').checked ? Math.floor(Math.random() * 1e8) : (+$('seed').value || 0),
-                             preset, bg: bgVal,
-                             length: durFrames(), fps: durFrames() / +$('lengthSel').value,
-                             loop: $('loopChk').checked, outdir }) });
-    tab = 'queue'; syncTabs(); pollJobs(); loadRuns();
-  } catch (e) { alert(e.message); }
-  $('go').disabled = !currentImage;
-};
-
-function syncTabs() {
-  $('tabQueue').classList.toggle('active', tab === 'queue');
-  $('tabDone').classList.toggle('active', tab === 'done');
-}
-$('tabQueue').onclick = () => { tab = 'queue'; syncTabs(); renderJobs(); };
-$('tabDone').onclick = () => { tab = 'done'; syncTabs(); renderJobs(); };
-$('btnClear').onclick = async () => { await api('/api/clear', {method:'POST'}); renderJobs(); };
-
-let lastJobs = [];
-let lastDoneCount = -1;
-async function pollJobs() {
-  try {
-    lastJobs = await api('/api/jobs'); renderJobs();
-    const done = lastJobs.filter(j => j.status !== 'running').length;
-    if (done !== lastDoneCount) { lastDoneCount = done; loadRuns(); }
-  } catch (e) {}
-}
-setInterval(pollJobs, 1500);
-
-function renderJobs() {
-  const active = lastJobs.filter(j => j.status === 'running');
-  const finished = lastJobs.filter(j => j.status !== 'running');
-  $('cntQueue').textContent = active.length;
-  $('cntQueue').classList.toggle('zero', !active.length);
-  $('cntDone').textContent = finished.length;
-  $('cntDone').classList.toggle('zero', !finished.length);
-  const list = tab === 'queue' ? active : finished;
-  if (!list.length) {
-    $('queueList').innerHTML = `<div class="empty">${tab === 'queue' ? 'Очередь пуста' : 'Пока ничего не завершено в этой сессии — результаты всех прогонов ниже'}</div>`;
-    return;
-  }
-  $('queueList').innerHTML = list.map(j => {
-    const meta = `${j.length ?? 97} кадров · ${+((j.fps ?? 24)).toFixed(2)} fps${j.loop ? ' · 🔁' : ''} · seed: ${j.seed}`;
-    const pct = j.progress && j.progress[1] ? Math.round(j.progress[0] / j.progress[1] * 100) : null;
-    const elapsed = (Date.now() / 1000 - j.started);
-    let stat, bar = '';
-    if (j.status === 'running') {
-      if (pct !== null) {
-        bar = `<div class="prog"><div class="bar" style="width:${pct}%"></div></div>`;
-        stat = `Генерация... ${pct}% · ${fmtEta(elapsed * (100 - pct) / Math.max(pct, 1))}`;
-      } else if (j.queue_pos) {
-        stat = `🕐 В очереди (позиция ${j.queue_pos})`;
-      } else {
-        bar = `<div class="prog"><div class="bar" style="width:8%"></div></div>`;
-        stat = `<span class="spin"></span>${esc(j.node || 'Подготовка...')}`;
-      }
-    } else if (j.status === 'done') { stat = '✓ Готово'; }
-    else if (j.status === 'cancelled') { stat = 'Отменено'; }
-    else { stat = `<span class="err">${esc(j.error || 'Ошибка')}</span>`; }
-    const actions = j.status === 'running'
-      ? `<button class="btn-cancel" data-cancel="${j.id}">⏹ Отменить</button>`
-      : (j.mp4 ? `<button class="btn-play-sm" data-play="${esc(j.mp4)}|${esc(j.run)}|${esc(j.preset)}">▶</button>
-                 <button class="btn-play-sm" data-loop="${esc(j.run)}|${esc(j.preset)}">🗡</button>` : '');
-    return `<div class="qrow">
-      <img src="${fileUrl(j.thumb)}" alt="">
-      <div class="qmain">
-        <div class="qname">${presetChip(j.preset)}<span class="ellip" title="${esc(j.run)}">${esc(j.run)}</span></div>
-        <div class="qmeta">${meta}</div>
-        ${bar}
-        <div class="qstat">${stat}</div>
-      </div>
-      <div style="display:flex;gap:6px">${actions}</div>
-    </div>`;
-  }).join('');
-  $('queueList').querySelectorAll('[data-cancel]').forEach(b =>
-    b.onclick = () => api('/api/cancel', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ job: b.dataset.cancel })}).then(pollJobs));
-  $('queueList').querySelectorAll('[data-play]').forEach(b =>
-    b.onclick = () => { const [mp4, name, p] = b.dataset.play.split('|'); playVideo(name, mp4, p); });
-  $('queueList').querySelectorAll('[data-loop]').forEach(b =>
-    b.onclick = () => { const [run, p] = b.dataset.loop.split('|'); selectRun(run, p); });
-}
 
 let lastRuns = [];
 async function loadRuns() {
