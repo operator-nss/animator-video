@@ -10,8 +10,10 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-def suggest(files, warmup=3, min_period=8, max_period=48):
+def suggest(files, warmup=3, min_period=8, max_period=None):
     """Return {'period', 'start', 'seam', 'runners'} for lossless frame files."""
+    if max_period is None:
+        max_period = len(files)//2
     if len(files) < min_period + warmup + 2:
         raise ValueError('Not enough frames')
     frames = np.stack([
@@ -36,7 +38,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('source', type=Path, help='Directory with lossless frame_*.png')
     parser.add_argument('--min-period', type=int, default=8)
-    parser.add_argument('--max-period', type=int, default=48)
+    parser.add_argument('--max-period', type=int, default=None, help='Default: half the frames')
     parser.add_argument('--warmup', type=int, default=3, help='Skip first frames where I2V settles')
     args = parser.parse_args()
 

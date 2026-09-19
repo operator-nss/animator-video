@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+import imageio_ffmpeg
 
 def remove_background(image, color='green'):
     rgb = np.asarray(image.convert('RGB'), dtype=np.float32) / 255
@@ -56,6 +57,15 @@ def export(files, start, end, stride, source_fps, output: Path, color='green'):
     atlas.save(output/'walk-atlas.png')
     fps = source_fps/stride
     frames[0].save(output/'walk-preview.webp', save_all=True, append_images=frames[1:], duration=round(1000/fps), loop=0, lossless=True)
+    # Looped mp4 encoded from the same lossless source frames (chroma background, no alpha).
+    with Image.open(selected[0]) as probe:
+        vw, vh = probe.size
+    writer = imageio_ffmpeg.write_frames(str(output/'walk-loop.mp4'), (vw, vh), fps=fps, codec='libx264', quality=7)
+    writer.send(None)
+    for path in selected:
+        with Image.open(path) as original:
+            writer.send(np.asarray(original.convert('RGB')).tobytes())
+    writer.close()
     meta = {'frames': len(frames), 'fps': fps, 'cell': [width, height], 'columns': columns, 'source_start': start, 'source_end_exclusive': end, 'stride': stride, 'background_removal': f'{color} dominance; inspect edges visually', 'loop_verified': False}
     (output/'animation.json').write_text(json.dumps(meta, indent=2), encoding='utf-8')
     return meta

@@ -85,7 +85,7 @@ COLOR_BY_INT = {v: k for k, v in CHROMA.items()}  # EmptyImage color int -> name
 def run_info(d):
     """Static metadata of a finished run directory for the results grid."""
     name = d.name
-    preset, seed, image, bg = None, None, None, 'green'
+    preset, seed, image, bg, fps = None, None, None, 'green', None
     for p in PRESETS:
         if f'-{p}-' in name:
             preset = p
@@ -98,13 +98,17 @@ def run_info(d):
         try:
             graph = json.loads(wf.read_text(encoding='utf-8'))
             image = graph.get('5', {}).get('inputs', {}).get('image')
+            fps = graph.get('14', {}).get('inputs', {}).get('fps')
+            if graph.get('9', {}).get('class_type') == 'HunyuanVideo15ImageToVideoLoop':
+                info['loop'] = True
             for node in graph.values():
                 if node.get('class_type') == 'EmptyImage':
                     bg = COLOR_BY_INT.get(node.get('inputs', {}).get('color'), 'green')
                     break
         except Exception:
             pass
-    return {'preset': preset, 'seed': seed, 'image': image, 'bg': bg}
+    return {'preset': preset, 'seed': seed, 'image': image, 'bg': bg,
+            **({'fps': int(fps)} if fps else {})}
 
 def list_runs():
     seen, runs = set(), []
@@ -257,6 +261,13 @@ async def handle_generate(request):
     preset = body.get('preset', 'walk')
     seed = int(body.get('seed', 19092026))
     bg = body.get('bg', 'green')
+    length = int(body.get('length', 97))
+    fps = int(body.get('fps', 24))
+    loop = bool(body.get('loop', False))
+    if (length - 1) % 4 or not 9 <= length <= 16384:
+        raise web.HTTPBadRequest(text='Число кадров должно быть 4k+1 (49, 73, 97, 121)')
+    if not 1 <= fps <= 60:
+        raise web.HTTPBadRequest(text='fps от 1 до 60')
     outdir = Path(body.get('outdir') or OUTPUTS)
     if not outdir.is_absolute():
         outdir = ROOT/outdir
@@ -276,7 +287,7 @@ async def handle_generate(request):
     run_name = f'{source.stem}-{preset}-{seed}'
     (ROOT/'outputs'/run_name).mkdir(parents=True, exist_ok=True)
     prompt = (ROOT/'workflows/prompts'/f'{preset}.txt').read_text(encoding='utf-8').replace('{chroma}', CHROMA_TEXT[bg])
-    graph = build_workflow(comfy_input.name, prompt, seed, f'{source.stem}-{preset}', bg)
+    graph = build_workflow(comfy_input.name, prompt, seed, f'{source.stem}-{preset}', bg, length, fps, loop)
     (ROOT/'outputs'/run_name/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')
     client_id = uuid.uuid4().hex
     try:
@@ -291,6 +302,7 @@ async def handle_generate(request):
     JOBS[job_id] = {'id': job_id, 'status': 'running', 'node': None, 'error': None, 'progress': None,
                      'run': run_name, 'mp4': None, 'suggestion': None, 'queue_pos': None,
                      'image': source.name, 'seed': seed, 'preset': preset, 'outdir': str(outdir),
+                     'length': length, 'fps': fps, 'loop': loop,
                      'thumb': f'inputs/{source.name}', 'prompt_id': submitted['prompt_id'],
                      'started': time.time(), 'finished': None, 'cancelling': False}
     asyncio.create_task(track_job(job_id, submitted['prompt_id'], run_name, client_id))
@@ -346,10 +358,11 @@ async def handle_loop(request):
         raise web.HTTPNotFound(text='Прогон не найден')
     result = await asyncio.to_thread(suggest_loop, files)
     start, period = result['start'], result['period']
+    d = files[0].parent
     return web.json_response({**result,
         'run': run, 'frames': len(files),
-        'seam_a': f'outputs/{run}/{files[start].name}',
-        'seam_b': f'outputs/{run}/{files[start+period].name}'})
+        'seam_a': f'{d}\\{files[start].name}',
+        'seam_b': f'{d}\\{files[start+period].name}'})
 
 async def handle_export(request):
     body = await request.json()
@@ -370,7 +383,8 @@ async def handle_export(request):
         raise web.HTTPBadRequest(text=str(exc))
     return web.json_response({**meta, 'run': run, 'dir': f'outputs/{name}',
                               'preview': f'outputs/{name}/walk-preview.webp',
-                              'atlas': f'outputs/{name}/walk-atlas.png'})
+                              'atlas': f'outputs/{name}/walk-atlas.png',
+                              'loopmp4': f'outputs/{name}/walk-loop.mp4'})
 
 async def handle_pick_folder(request):
     """Native Windows folder picker via a short-lived PowerShell dialog process."""
@@ -605,6 +619,23 @@ img.wide { width:420px; border-radius:6px;
         <select disabled><option>480 × 480 (1:1)</option></select></label>
       <label class="field">Количество кадров
         <select disabled><option>97 (рекомендуется)</option></select></label>
+      <label class="field">длительность
+        <select id="lengthSel">
+          <option value="49">2 секунды</option>
+          <option value="73">3 секунды</option>
+          <option value="97" selected>4 секунды</option>
+          <option value="121">5 секунд</option>
+        </select></label>
+      <label class="field">fps видео
+        <select id="fpsSel">
+          <option value="12">12 — медленно</option>
+          <option value="18">18</option>
+          <option value="24" selected>24 — обычно</option>
+        </select></label>
+      <label class="field" style="justify-content:flex-end;padding-bottom:2px">
+        <span style="display:flex;align-items:center;gap:6px;color:var(--text);font-size:13px">
+          <input type="checkbox" id="loopChk" style="min-width:auto"> 🔁 зациклить (первый = последний кадр)
+        </span></label>
       <label class="field">цвет фона
         <select id="bgSel">
           <option value="green" selected>🟢 Зелёный</option>
@@ -625,7 +656,7 @@ img.wide { width:420px; border-radius:6px;
           <button class="dice" id="pickDir" title="Выбрать папку">📂</button>
         </span></label>
     </div>
-    <div class="caption">Задача будет поставлена в очередь; ходьба/бег/стояние — циклы, атака/урон/смерть — одноразовые. Прогон создаётся в outputs и по готовности переносится в выбранную папку.</div>
+    <div class="caption">Задача будет поставлена в очередь; ходьба/бег/стояние — циклы, атака/урон/смерть — одноразовые. Прогон создаётся в outputs и по готовности переносится в выбранную папку. fps меняет скорость воспроизведения готового видео (генерация всегда 24 к/с).</div>
   </div>
 </section>
 
@@ -661,6 +692,7 @@ img.wide { width:420px; border-radius:6px;
   </div>
   <div class="qstat" id="expStatus"></div>
   <div id="expResult" class="hidden" style="margin-top:12px">
+    <video id="expLoopVideo" controls loop muted style="width:420px;border-radius:6px;background:#000"></video><br>
     <img class="wide" id="expPreview"><br>
     <img class="wide" id="expAtlas" style="margin-top:10px">
     <div style="margin-top:8px">
@@ -820,7 +852,9 @@ $('go').onclick = async () => {
   localStorage.setItem('outDir', outdir);
   try {
     const res = await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ image: currentImage, seed: +$('seed').value || 0, preset, bg: $('bgSel').value, outdir }) });
+      body: JSON.stringify({ image: currentImage, seed: +$('seed').value || 0, preset, bg: $('bgSel').value,
+                             length: +$('lengthSel').value, fps: +$('fpsSel').value,
+                             loop: $('loopChk').checked, outdir }) });
     tab = 'queue'; syncTabs(); pollJobs(); loadRuns();
   } catch (e) { alert(e.message); }
   $('go').disabled = !currentImage;
@@ -858,7 +892,7 @@ function renderJobs() {
     return;
   }
   $('queueList').innerHTML = list.map(j => {
-    const meta = `480×480 · 97 кадров · seed: ${j.seed}`;
+    const meta = `${j.length ?? 97} кадров · ${j.fps ?? 24} fps${j.loop ? ' · 🔁' : ''} · seed: ${j.seed}`;
     const pct = j.progress && j.progress[1] ? Math.round(j.progress[0] / j.progress[1] * 100) : null;
     const elapsed = (Date.now() / 1000 - j.started);
     let stat, bar = '';
@@ -906,11 +940,15 @@ async function loadRuns() {
 $('showAll').onclick = () => { showAll = !showAll; renderRuns();
   $('showAll').textContent = showAll ? 'Показать последние ↓' : 'Показать все →'; };
 
+function fmtDur(frames, fps) {
+  const s = frames / (fps || 24);
+  return `0:${String(Math.max(1, Math.round(s))).padStart(2, '0')}`;
+}
 function renderRuns() {
   const runs = showAll ? lastRuns : lastRuns.slice(0, 6);
   $('resGrid').innerHTML = runs.map(r => `
     <div class="rcard">
-      <div class="rthumb">${r.preset ? presetChip(r.preset, 'onthumb') : ''}<img src="${fileUrl(r.reference)}" loading="lazy" alt=""><span class="badge">0:04</span></div>
+      <div class="rthumb">${r.preset ? presetChip(r.preset, 'onthumb') : ''}${r.loop ? '<span class="chip onthumb" style="left:auto;right:8px">🔁</span>' : ''}<img src="${fileUrl(r.reference)}" loading="lazy" alt=""><span class="badge">${fmtDur(r.frames, r.fps)}</span></div>
       <div class="rbody">
         <div class="rtitle-row">
           <div class="rtitle" title="${esc(r.name)}">${esc(r.name)}</div>
@@ -922,7 +960,7 @@ function renderRuns() {
             </div>
           </div>
         </div>
-        <div class="rmeta">${fmtDate(r.modified)}<br>480×480 · 97 кадров</div>
+        <div class="rmeta">${fmtDate(r.modified)}<br>480×480 · ${r.frames} кадров · ${r.fps ?? 24} fps${r.loop ? ' · зациклено' : ''}</div>
         <div class="rbtns">
           ${r.mp4 ? `<button class="btn-primary" data-play="${esc(r.mp4)}|${esc(r.name)}|${esc(r.preset || '')}">▶ Воспроизвести</button>` : ''}
           <button class="btn-re" data-rerun="${esc(r.name)}" ${r.image ? '' : 'disabled title="исходный PNG не найден"'}>↻</button>
@@ -950,7 +988,8 @@ async function rerun(runName) {
   try {
     await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ image: r.image, seed: r.seed ?? 0, preset: r.preset || 'walk',
-                             bg: r.bg || 'green', outdir: r.dir || 'outputs' }) });
+                             bg: r.bg || 'green', outdir: r.dir || 'outputs',
+                             length: r.frames || 97, fps: r.fps ?? 24, loop: !!r.loop }) });
     tab = 'queue'; syncTabs(); pollJobs();
   } catch (e) { alert(e.message); }
 }
@@ -990,14 +1029,34 @@ async function selectRun(run, presetHint) {
   $('expStatus').textContent = '';
   $('loopPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
   const frames = lastRuns.find(r => r.name === run)?.frames ?? 97;
+  const runDir = lastRuns.find(r => r.name === run)?.dir || ('outputs/' + run);
+  const isLooped = lastRuns.find(r => r.name === run)?.loop;
   const oneShot = presetHint ? oneshotIds.has(presetHint)
     : new RegExp('-(' + [...oneshotIds].join('|') + ')-').test(run);
+  if (isLooped && !oneShot) {
+    $('seamALabel').textContent = 'первый кадр';
+    $('seamBLabel').textContent = 'последний кадр (должен совпадать)';
+    $('seamA').src = fileUrl(runDir + '/frame_00001_.png');
+    $('seamB').src = fileUrl(runDir + '/frame_' + String(frames).padStart(5, '0') + '_.png');
+    $('expStart').value = 0; $('expEnd').value = frames;
+    $('expName').value = run.replace(/-\d+$/, '') + '-loop';
+    $('loopSuggest').innerHTML = '🔁 Видео сгенерировано с привязкой последнего кадра к первому. ' +
+      'Сравните пару: если позы совпадают достаточно — экспортируйте весь диапазон. ' +
+      '<span class="spin"></span>Ищу и внутренний цикл…';
+    try {
+      const s = await api('/api/loop?run=' + encodeURIComponent(run));
+      $('loopSuggest').innerHTML = '🔁 Видео сгенерировано с привязкой последнего кадра к первому. ' +
+        `Сравните пару: если позы совпадают достаточно — весь диапазон (поля уже заполнены). ` +
+        `Если шов заметен — точнее внутренний цикл: период ${s.period}, с кадра ${s.start + 1} (шов ${s.seam.toFixed(1)}).`;
+    } catch (e) { /* suggestion optional here */ }
+    return;
+  }
   if (oneShot) {
     $('loopSuggest').innerHTML = 'Одноразовая анимация (без цикла): обычно экспортируют весь диапазон, лишние кадры в конце обрезайте по факту. Показаны первый и последний кадры — для контроля.';
     $('seamALabel').textContent = 'первый кадр';
     $('seamBLabel').textContent = 'последний кадр';
-    $('seamA').src = fileUrl(`outputs/${run}/frame_00001_.png`);
-    $('seamB').src = fileUrl(`outputs/${run}/frame_${String(frames).padStart(5, '0')}_.png`);
+    $('seamA').src = fileUrl(runDir + '/frame_00001_.png');
+    $('seamB').src = fileUrl(runDir + '/frame_' + String(frames).padStart(5, '0') + '_.png');
     $('expStart').value = 0; $('expEnd').value = frames;
     $('expName').value = run.replace(/-\d+$/, '') + '-loop';
     return;
@@ -1031,6 +1090,7 @@ $('expGo').onclick = async () => {
                              stride: +$('expStride').value, name: $('expName').value,
                              bg: selectedBg || 'green' }) });
     $('expStatus').textContent = `Готово: ${res.frames} кадров, ${res.fps} fps`;
+    $('expLoopVideo').src = fileUrl(res.loopmp4);
     $('expPreview').src = fileUrl(res.preview);
     $('expAtlas').src = fileUrl(res.atlas);
     $('expPath').textContent = res.dir;

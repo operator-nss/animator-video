@@ -25,14 +25,20 @@ def fit_box(width, height):
     scale = min(FIT / width, FIT / height)
     return max(1, round(width * scale)), max(1, round(height * scale))
 
-def workflow(image, prompt, seed, name, bg='green'):
+def workflow(image, prompt, seed, name, bg='green', length=97, fps=24, loop=False):
     def node(kind, **inputs):
         return {'class_type': kind, 'inputs': inputs}
+    if (length - 1) % 4 or not 9 <= length <= 16384:
+        raise ValueError('length must be 4k+1 frames (49, 97, 121, ...)')
     chroma = CHROMA[bg]
     with Image.open(ROOT/'runtime/ComfyUI/input'/image) as source:
         width, height = source.size
     fit_w, fit_h = fit_box(width, height)
     x, y = (CANVAS - fit_w) // 2, (CANVAS - fit_h) // 2
+    i2v_inputs = dict(positive=['7', 0], negative=['8', 0], vae=['3', 0], width=CANVAS, height=CANVAS,
+                      length=length, batch_size=1, start_image=['21', 0], clip_vision_output=['6', 0])
+    if loop:
+        i2v_inputs['end_image'] = ['21', 0]
     return {
         '1': node('UNETLoader', unet_name='hunyuanvideo1.5_480p_i2v_step_distilled_fp8_scaled.safetensors', weight_dtype='default'),
         '2': node('DualCLIPLoader', clip_name1='qwen_2.5_vl_7b_fp8_scaled.safetensors', clip_name2='byt5_small_glyphxl_fp16.safetensors', type='hunyuan_video_15', device='default'),
@@ -49,12 +55,12 @@ def workflow(image, prompt, seed, name, bg='green'):
         '6': node('CLIPVisionEncode', clip_vision=['4', 0], image=['21', 0], crop='center'),
         '7': node('CLIPTextEncode', clip=['2', 0], text=prompt),
         '8': node('CLIPTextEncode', clip=['2', 0], text=''),
-        '9': node('HunyuanVideo15ImageToVideo', positive=['7', 0], negative=['8', 0], vae=['3', 0], width=CANVAS, height=CANVAS, length=97, batch_size=1, start_image=['21', 0], clip_vision_output=['6', 0]),
+        '9': node('HunyuanVideo15ImageToVideoLoop' if loop else 'HunyuanVideo15ImageToVideo', **i2v_inputs),
         '10': node('ModelSamplingSD3', model=['1', 0], shift=7),
         '11': node('KSampler', model=['10', 0], seed=seed, steps=12, cfg=1, sampler_name='euler', scheduler='simple', positive=['9', 0], negative=['9', 1], latent_image=['9', 2], denoise=1),
         '12': node('VAEDecodeTiled', samples=['11', 0], vae=['3', 0], tile_size=256, overlap=64, temporal_size=4096, temporal_overlap=8),
         '13': node('SaveImage', images=['12', 0], filename_prefix=f'{name}-{seed}/frame'),
-        '14': node('CreateVideo', images=['12', 0], fps=24),
+        '14': node('CreateVideo', images=['12', 0], fps=fps),
         '15': node('SaveVideo', video=['14', 0], filename_prefix=f'{name}-{seed}/walk', format='mp4', **{'format.codec': 'h264'}),
     }
 
@@ -64,6 +70,9 @@ if __name__ == '__main__':
     parser.add_argument('--preset', choices=PRESETS, default='walk')
     parser.add_argument('--prompt', type=Path, default=None, help='Override preset with a custom prompt file')
     parser.add_argument('--bg', choices=sorted(CHROMA), default='green', help='Chroma-key background color')
+    parser.add_argument('--length', type=int, default=97, help='Frames, 4k+1 (49=2s, 73=3s, 97=4s, 121=5s)')
+    parser.add_argument('--fps', type=int, default=24, help='Output video fps (playback speed)')
+    parser.add_argument('--loop', action='store_true', help='Pin the last frame to the start image (custom node)')
     parser.add_argument('--seed', type=int, default=19092026)
     parser.add_argument('--url', default='http://127.0.0.1:8188')
     args = parser.parse_args()
@@ -73,7 +82,7 @@ if __name__ == '__main__':
         shutil.copy2(args.image, dest)
     name = f'{args.image.stem}-{args.preset}'
     prompt = prompt_file.read_text(encoding='utf-8').replace('{chroma}', CHROMA_TEXT[args.bg])
-    graph = workflow(dest.name, prompt, args.seed, name, args.bg)
+    graph = workflow(dest.name, prompt, args.seed, name, args.bg, args.length, args.fps, args.loop)
     run = ROOT/'outputs'/f'{name}-{args.seed}'
     run.mkdir(parents=True, exist_ok=True)
     (run/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')
