@@ -492,6 +492,21 @@ h1 { font-size:20px; margin:0; }
 .seedrow { display:flex; gap:6px; }
 .dice { width:38px; background:var(--input); border:1px solid var(--border); border-radius:8px; font-size:16px; }
 .dice:hover { border-color:var(--accent); }
+input[type="range"] { -webkit-appearance:none; appearance:none; width:100%; height:26px; background:transparent;
+  border:none; padding:0; cursor:pointer; }
+input[type="range"]::-webkit-slider-runnable-track { height:6px; border-radius:4px;
+  background:linear-gradient(90deg, var(--accent) var(--fill, 50%), #232d3f var(--fill, 50%)); }
+input[type="range"]::-webkit-slider-thumb { -webkit-appearance:none; width:16px; height:16px; margin-top:-5px;
+  border-radius:50%; background:#fff; border:3px solid var(--accent); box-shadow:0 1px 4px rgba(0,0,0,.5); }
+.slider { display:flex; flex-direction:column; gap:2px; min-width:150px; }
+.slider .srow { display:flex; justify-content:space-between; align-items:baseline; }
+.slider .sval { font-size:12.5px; color:var(--text); background:var(--panel2); border:1px solid var(--border);
+  border-radius:6px; padding:1px 8px; font-weight:600; white-space:nowrap; }
+.slider .sname { font-size:13px; color:var(--muted); }
+.seg { display:flex; background:var(--input); border:1px solid var(--border); border-radius:8px; padding:3px; gap:3px; }
+.seg button { flex:1; background:transparent; color:var(--muted); padding:6px 10px; border-radius:6px; font-size:13px; }
+.seg button.active { background:var(--accent); color:#fff; }
+select option { background-color:#1a2230; color:#f0f4f8; }
 .btn-primary { background:var(--accent); color:#fff; padding:10px 22px; font-weight:600;
   box-shadow:0 4px 14px rgba(59,130,246,.35); }
 .btn-primary:hover { background:var(--accent2); }
@@ -615,33 +630,28 @@ img.wide { width:420px; border-radius:6px;
     <h2>Настройки анимации</h2>
     <div class="presets" id="presets"></div>
     <div class="form-row">
-      <label class="field">Размер кадра
-        <select disabled><option>480 × 480 (1:1)</option></select></label>
-      <label class="field">Количество кадров
-        <select disabled><option>97 (рекомендуется)</option></select></label>
-      <label class="field">длительность
-        <select id="lengthSel">
-          <option value="49">2 секунды</option>
-          <option value="73">3 секунды</option>
-          <option value="97" selected>4 секунды</option>
-          <option value="121">5 секунд</option>
-        </select></label>
-      <label class="field">fps видео
-        <select id="fpsSel">
-          <option value="12">12 — медленно</option>
-          <option value="18">18</option>
-          <option value="24" selected>24 — обычно</option>
-        </select></label>
+      <div class="slider">
+        <div class="srow"><span class="sname">длительность</span><span class="sval" id="lengthVal">4.0 с · 97 кадров</span></div>
+        <input type="range" id="lengthSel" min="9" max="121" step="4" value="97">
+      </div>
+      <div class="slider">
+        <div class="srow"><span class="sname">fps видео</span><span class="sval" id="fpsVal">24</span></div>
+        <input type="range" id="fpsSel" min="6" max="48" step="1" value="24">
+      </div>
+      <div class="slider" style="min-width:150px">
+        <div class="srow"><span class="sname">цвет фона</span></div>
+        <div class="seg" id="bgSeg">
+          <button type="button" data-bg="green" class="active">🟢 Зелёный</button>
+          <button type="button" data-bg="blue">🔵 Синий</button>
+          <button type="button" data-bg="magenta">🟣 Пурпур</button>
+        </div>
+      </div>
       <label class="field" style="justify-content:flex-end;padding-bottom:2px">
         <span style="display:flex;align-items:center;gap:6px;color:var(--text);font-size:13px">
-          <input type="checkbox" id="loopChk" style="min-width:auto"> 🔁 зациклить (первый = последний кадр)
+          <input type="checkbox" id="loopChk" style="min-width:auto"> 🔁 зациклить
         </span></label>
-      <label class="field">цвет фона
-        <select id="bgSel">
-          <option value="green" selected>🟢 Зелёный</option>
-          <option value="blue">🔵 Синий</option>
-          <option value="magenta">🟣 Пурпурный</option>
-        </select></label>
+    </div>
+    <div class="form-row">
       <label class="field">Seed (опционально)
         <span class="seedrow">
           <input id="seed" type="number" value="19092026" style="width:120px">
@@ -684,9 +694,18 @@ img.wide { width:420px; border-radius:6px;
     <div><div class="note" id="seamBLabel">кадр сразу после цикла (должен совпадать)</div><img id="seamB"></div>
   </div>
   <div class="loopgrid">
-    <label class="field">start <input id="expStart" type="number" style="width:90px"></label>
-    <label class="field">end <input id="expEnd" type="number" style="width:90px"></label>
-    <label class="field">шаг (2 → 12 fps) <input id="expStride" type="number" value="2" style="width:80px"></label>
+    <div class="slider" style="min-width:210px">
+      <div class="srow"><span class="sname">начало цикла</span><span class="sval" id="expStartVal">от 0</span></div>
+      <input type="range" id="expStart" min="0" max="96" step="1" value="0">
+    </div>
+    <div class="slider" style="min-width:210px">
+      <div class="srow"><span class="sname">конец цикла</span><span class="sval" id="expEndVal">до 97</span></div>
+      <input type="range" id="expEnd" min="1" max="97" step="1" value="97">
+    </div>
+    <div class="slider" style="min-width:190px">
+      <div class="srow"><span class="sname">шаг кадров</span><span class="sval" id="expStrideVal">шаг 2 · 12 fps</span></div>
+      <input type="range" id="expStride" min="1" max="6" step="1" value="2">
+    </div>
     <label class="field">имя экспорта <input id="expName" style="width:220px"></label>
     <button class="btn-primary" id="expGo">Экспортировать цикл</button>
   </div>
@@ -834,6 +853,26 @@ async function upload(file) {
 }
 
 $('dice').onclick = () => { $('seed').value = Math.floor(Math.random() * 1e8); };
+let bgVal = 'green';
+$('bgSeg').querySelectorAll('button').forEach(b => b.onclick = () => {
+  bgVal = b.dataset.bg;
+  $('bgSeg').querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b));
+});
+function bindRange(el, badge, fmt) {
+  const upd = () => {
+    const pct = (el.value - el.min) / Math.max(el.max - el.min, 1) * 100;
+    el.style.setProperty('--fill', pct + '%');
+    if (badge) badge.textContent = fmt(+el.value);
+  };
+  el.addEventListener('input', upd);
+  upd();
+}
+function setRange(id, v) { const el = $(id); el.value = v; el.dispatchEvent(new Event('input')); }
+bindRange($('lengthSel'), $('lengthVal'), v => ((v - 1) / 24).toFixed(2).replace(/\.?0+$/, '') + ' с · ' + v + ' кадров');
+bindRange($('fpsSel'), $('fpsVal'), v => String(v));
+bindRange($('expStart'), $('expStartVal'), v => 'от ' + v);
+bindRange($('expEnd'), $('expEndVal'), v => 'до ' + v);
+bindRange($('expStride'), $('expStrideVal'), v => 'шаг ' + v + ' · ' + (24 / v).toFixed(0) + ' fps');
 $('outDir').value = localStorage.getItem('outDir') || 'outputs';
 $('pickDir').onclick = async () => {
   $('pickDir').disabled = true;
@@ -852,7 +891,7 @@ $('go').onclick = async () => {
   localStorage.setItem('outDir', outdir);
   try {
     const res = await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ image: currentImage, seed: +$('seed').value || 0, preset, bg: $('bgSel').value,
+      body: JSON.stringify({ image: currentImage, seed: +$('seed').value || 0, preset, bg: bgVal,
                              length: +$('lengthSel').value, fps: +$('fpsSel').value,
                              loop: $('loopChk').checked, outdir }) });
     tab = 'queue'; syncTabs(); pollJobs(); loadRuns();
@@ -1030,6 +1069,8 @@ async function selectRun(run, presetHint) {
   $('loopPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
   const frames = lastRuns.find(r => r.name === run)?.frames ?? 97;
   const runDir = lastRuns.find(r => r.name === run)?.dir || ('outputs/' + run);
+  $('expStart').max = String(Math.max(frames - 1, 0));
+  $('expEnd').max = String(frames);
   const isLooped = lastRuns.find(r => r.name === run)?.loop;
   const oneShot = presetHint ? oneshotIds.has(presetHint)
     : new RegExp('-(' + [...oneshotIds].join('|') + ')-').test(run);
@@ -1038,7 +1079,7 @@ async function selectRun(run, presetHint) {
     $('seamBLabel').textContent = 'последний кадр (должен совпадать)';
     $('seamA').src = fileUrl(runDir + '/frame_00001_.png');
     $('seamB').src = fileUrl(runDir + '/frame_' + String(frames).padStart(5, '0') + '_.png');
-    $('expStart').value = 0; $('expEnd').value = frames;
+    setRange('expStart', 0); setRange('expEnd', frames);
     $('expName').value = run.replace(/-\d+$/, '') + '-loop';
     $('loopSuggest').innerHTML = '🔁 Видео сгенерировано с привязкой последнего кадра к первому. ' +
       'Сравните пару: если позы совпадают достаточно — экспортируйте весь диапазон. ' +
@@ -1057,7 +1098,7 @@ async function selectRun(run, presetHint) {
     $('seamBLabel').textContent = 'последний кадр';
     $('seamA').src = fileUrl(runDir + '/frame_00001_.png');
     $('seamB').src = fileUrl(runDir + '/frame_' + String(frames).padStart(5, '0') + '_.png');
-    $('expStart').value = 0; $('expEnd').value = frames;
+    setRange('expStart', 0); setRange('expEnd', frames);
     $('expName').value = run.replace(/-\d+$/, '') + '-loop';
     return;
   }
@@ -1073,7 +1114,7 @@ async function selectRun(run, presetHint) {
     $('seamBLabel').textContent = 'кадр сразу после цикла (должен совпадать)';
     $('seamA').src = fileUrl(s.seam_a);
     $('seamB').src = fileUrl(s.seam_b);
-    $('expStart').value = s.start; $('expEnd').value = s.start + s.period;
+    setRange('expStart', s.start); setRange('expEnd', s.start + s.period);
     $('expName').value = run.replace(/-\d+$/, '') + '-loop';
   } catch (e) {
     $('loopSuggest').innerHTML = `<span class="err">${esc(e.message)}</span>`;
