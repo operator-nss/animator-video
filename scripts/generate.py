@@ -1,0 +1,94 @@
+"""Run a local HunyuanVideo I2V job; preserve workflow and execution evidence."""
+import argparse
+import json
+from pathlib import Path
+import shutil
+import time
+import urllib.request
+
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+PRESETS = sorted(p.stem for p in (ROOT/'workflows/prompts').glob('*.txt'))
+CANVAS = 480      # model-facing square canvas
+FIT = CANVAS - 32  # source fits into this box, >=16 px blue margin on every side
+CHROMA = {'green': 0x00FF00, 'blue': 0x0000FF, 'magenta': 0xFF00FF}
+CHROMA_TEXT = {'green': 'green RGB(0,255,0)', 'blue': 'blue RGB(0,0,255)', 'magenta': 'magenta RGB(255,0,255)'}
+
+def request(base, path, data=None):
+    encoded = None if data is None else json.dumps(data).encode()
+    req = urllib.request.Request(base + path, data=encoded, headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=60) as response:
+        return json.load(response)
+
+def fit_box(width, height):
+    scale = min(FIT / width, FIT / height)
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+def workflow(image, prompt, seed, name, bg='green'):
+    def node(kind, **inputs):
+        return {'class_type': kind, 'inputs': inputs}
+    chroma = CHROMA[bg]
+    with Image.open(ROOT/'runtime/ComfyUI/input'/image) as source:
+        width, height = source.size
+    fit_w, fit_h = fit_box(width, height)
+    x, y = (CANVAS - fit_w) // 2, (CANVAS - fit_h) // 2
+    return {
+        '1': node('UNETLoader', unet_name='hunyuanvideo1.5_480p_i2v_step_distilled_fp8_scaled.safetensors', weight_dtype='default'),
+        '2': node('DualCLIPLoader', clip_name1='qwen_2.5_vl_7b_fp8_scaled.safetensors', clip_name2='byt5_small_glyphxl_fp16.safetensors', type='hunyuan_video_15', device='default'),
+        '3': node('VAELoader', vae_name='hunyuanvideo15_vae_fp16.safetensors'),
+        '4': node('CLIPVisionLoader', clip_name='sigclip_vision_patch14_384.safetensors'),
+        '5': node('LoadImage', image=image),
+        '16': node('InvertMask', mask=['5', 1]),
+        '17': node('EmptyImage', width=width, height=height, batch_size=1, color=chroma),
+        '18': node('ImageCompositeMasked', destination=['17', 0], source=['5', 0], mask=['16', 0], x=0, y=0, resize_source=False),
+        '19': node('ImageScale', image=['18', 0], upscale_method='lanczos', width=fit_w, height=fit_h, crop='disabled'),
+        '20': node('EmptyImage', width=CANVAS, height=CANVAS, batch_size=1, color=chroma),
+        '21': node('ImageCompositeMasked', destination=['20', 0], source=['19', 0], x=x, y=y, resize_source=False),
+        '22': node('SaveImage', images=['21', 0], filename_prefix=f'{name}-{seed}/reference'),
+        '6': node('CLIPVisionEncode', clip_vision=['4', 0], image=['21', 0], crop='center'),
+        '7': node('CLIPTextEncode', clip=['2', 0], text=prompt),
+        '8': node('CLIPTextEncode', clip=['2', 0], text=''),
+        '9': node('HunyuanVideo15ImageToVideo', positive=['7', 0], negative=['8', 0], vae=['3', 0], width=CANVAS, height=CANVAS, length=97, batch_size=1, start_image=['21', 0], clip_vision_output=['6', 0]),
+        '10': node('ModelSamplingSD3', model=['1', 0], shift=7),
+        '11': node('KSampler', model=['10', 0], seed=seed, steps=12, cfg=1, sampler_name='euler', scheduler='simple', positive=['9', 0], negative=['9', 1], latent_image=['9', 2], denoise=1),
+        '12': node('VAEDecodeTiled', samples=['11', 0], vae=['3', 0], tile_size=256, overlap=64, temporal_size=4096, temporal_overlap=8),
+        '13': node('SaveImage', images=['12', 0], filename_prefix=f'{name}-{seed}/frame'),
+        '14': node('CreateVideo', images=['12', 0], fps=24),
+        '15': node('SaveVideo', video=['14', 0], filename_prefix=f'{name}-{seed}/walk', format='mp4', **{'format.codec': 'h264'}),
+    }
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--image', type=Path, required=True)
+    parser.add_argument('--preset', choices=PRESETS, default='walk')
+    parser.add_argument('--prompt', type=Path, default=None, help='Override preset with a custom prompt file')
+    parser.add_argument('--bg', choices=sorted(CHROMA), default='green', help='Chroma-key background color')
+    parser.add_argument('--seed', type=int, default=19092026)
+    parser.add_argument('--url', default='http://127.0.0.1:8188')
+    args = parser.parse_args()
+    prompt_file = args.prompt or ROOT/'workflows/prompts'/f'{args.preset}.txt'
+    dest = ROOT/'runtime/ComfyUI/input'/args.image.name
+    if args.image.resolve() != dest.resolve():
+        shutil.copy2(args.image, dest)
+    name = f'{args.image.stem}-{args.preset}'
+    prompt = prompt_file.read_text(encoding='utf-8').replace('{chroma}', CHROMA_TEXT[args.bg])
+    graph = workflow(dest.name, prompt, args.seed, name, args.bg)
+    run = ROOT/'outputs'/f'{name}-{args.seed}'
+    run.mkdir(parents=True, exist_ok=True)
+    (run/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')
+    submitted = request(args.url, '/prompt', {'prompt': graph})
+    (run/'submission.json').write_text(json.dumps(submitted, indent=2))
+    if submitted.get('node_errors'):
+        raise RuntimeError(f'Validation failed: {json.dumps(submitted["node_errors"], indent=2)}')
+    job = submitted['prompt_id']
+    print(f'Submitted {job}', flush=True)
+    while True:
+        history = request(args.url, f'/history/{job}')
+        if job in history:
+            (run/'history.json').write_text(json.dumps(history[job], indent=2))
+            if history[job]['status']['status_str'] != 'success':
+                raise RuntimeError(f'Generation failed: inspect {run / "history.json"}')
+            print(f'Generation finished: {run}', flush=True)
+            break
+        time.sleep(10)

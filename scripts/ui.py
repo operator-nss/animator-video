@@ -1,0 +1,1071 @@
+"""Local web UI: upload a PNG, queue animation presets, cut loops, export atlases.
+
+Run:  .venv/Scripts/python.exe scripts/ui.py   ->  http://127.0.0.1:8788
+Requires the ComfyUI server (start-comfyui.ps1) for generation; browsing runs,
+loop hints and export work without it.
+"""
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+import webbrowser
+from pathlib import Path
+
+import aiohttp
+from aiohttp import web
+
+sys.path.insert(0, str(Path(__file__).parent))
+from export_frames import export  # noqa: E402
+from find_loop import suggest as suggest_loop  # noqa: E402
+from generate import ROOT, workflow as build_workflow, PRESETS, CHROMA, CHROMA_TEXT  # noqa: E402
+
+COMFY_URL = 'http://127.0.0.1:8188'
+PORT = 8788
+OUTPUTS = ROOT/'outputs'
+REGISTRY_FILE = ROOT/'.ui-runs.json'
+ONE_SHOT = ('attack', 'hit', 'death', 'jump', 'cast', 'dash', 'spawn')  # plays once, no loop
+NODE_NAMES = {
+    '1': 'Загрузка модели', '2': 'Загрузка текстового энкодера', '3': 'Загрузка VAE',
+    '4': 'Загрузка CLIP Vision', '5': 'Загрузка изображения', '9': 'Подготовка латента',
+    '11': 'Сэмплирование (самое долгое)', '12': 'VAE-декодирование',
+    '13': 'Сохранение кадров', '15': 'Кодирование mp4',
+}
+JOBS = {}
+CONTENT_TYPES = {'.png': 'image/png', '.mp4': 'video/mp4', '.webp': 'image/webp',
+                 '.json': 'application/json', '.txt': 'text/plain; charset=utf-8'}
+
+def safe_name(name):
+    """Allow any filesystem-safe name (spaces, Cyrillic), block path tricks."""
+    return bool(name) and not name.startswith('.') and not any(c in name for c in '/\\:')
+
+def load_registry():
+    try:
+        return json.loads(REGISTRY_FILE.read_text(encoding='utf-8'))
+    except Exception:
+        return []
+
+def save_registry(entries):
+    REGISTRY_FILE.write_text(json.dumps(entries, indent=1), encoding='utf-8')
+
+def registry_add(name, directory):
+    directory = str(Path(directory).resolve())
+    entries = [e for e in load_registry() if Path(e['dir']).resolve() != Path(directory)]
+    entries.insert(0, {'name': name, 'dir': directory})
+    save_registry(entries[-200:])
+
+def resolve_under(rel):
+    """Resolve rel against ROOT (absolute allowed), confined to outputs/, inputs/ and registry run dirs."""
+    target = (ROOT/Path(rel)).resolve()
+    allowed = [OUTPUTS.resolve(), (ROOT/'inputs').resolve()] + [Path(e['dir']).resolve() for e in load_registry()]
+    for root in allowed:
+        if target == root or root in target.parents:
+            return target
+    raise web.HTTPBadRequest(text='Path outside allowed roots')
+
+def run_dir_of(name):
+    """Locate a run directory by name: registry first (may live outside outputs), then outputs/."""
+    if not safe_name(name):
+        return None
+    for e in load_registry():
+        if e['name'] == name and Path(e['dir']).is_dir():
+            return Path(e['dir'])
+    d = OUTPUTS/name
+    return d if d.is_dir() else None
+
+def frame_files(run):
+    d = run_dir_of(run)
+    return sorted(d.glob('frame_*.png')) if d else []
+
+COLOR_BY_INT = {v: k for k, v in CHROMA.items()}  # EmptyImage color int -> name
+
+def run_info(d):
+    """Static metadata of a finished run directory for the results grid."""
+    name = d.name
+    preset, seed, image, bg = None, None, None, 'green'
+    for p in PRESETS:
+        if f'-{p}-' in name:
+            preset = p
+            tail = name.rsplit(f'-{p}-', 1)[1]
+            if tail.isdigit():
+                seed = int(tail)
+            break
+    wf = d/'workflow-api.json'
+    if wf.is_file():
+        try:
+            graph = json.loads(wf.read_text(encoding='utf-8'))
+            image = graph.get('5', {}).get('inputs', {}).get('image')
+            for node in graph.values():
+                if node.get('class_type') == 'EmptyImage':
+                    bg = COLOR_BY_INT.get(node.get('inputs', {}).get('color'), 'green')
+                    break
+        except Exception:
+            pass
+    return {'preset': preset, 'seed': seed, 'image': image, 'bg': bg}
+
+def list_runs():
+    seen, runs = set(), []
+
+    def add(d):
+        d = Path(d)
+        if not d.is_dir():
+            return
+        files = sorted(d.glob('frame_*.png'))
+        if not files:
+            return
+        key = str(d.resolve())
+        if key in seen:
+            return
+        seen.add(key)
+        mp4 = next(d.glob('*.mp4'), None)
+        runs.append({
+            'name': d.name,
+            'dir': key,
+            'frames': len(files),
+            'mp4': f'{key}\\{mp4.name}' if mp4 else None,
+            'reference': f'{key}\\reference_00001_.png',
+            'modified': time.strftime('%Y-%m-%d %H:%M', time.localtime(d.stat().st_mtime)),
+            **run_info(d),
+        })
+
+    for e in load_registry():
+        add(e['dir'])
+    for d in sorted(OUTPUTS.glob('*'), key=lambda p: p.stat().st_mtime, reverse=True):
+        add(d)
+    runs.sort(key=lambda r: r['modified'], reverse=True)
+    return runs
+
+async def track_job(job_id, prompt_id, run_name, client_id):
+    job = JOBS[job_id]
+    job['status'] = 'running'
+    session = aiohttp.ClientSession()
+    ws = None
+    try:
+        try:
+            ws = await session.ws_connect(f'{COMFY_URL}/ws?clientId={client_id}')
+        except Exception:
+            ws = None
+        while True:
+            if job['status'] == 'cancelled':
+                return
+            if ws is not None:
+                try:
+                    msg = await asyncio.wait_for(ws.receive(), timeout=2.0)
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        event = json.loads(msg.data)
+                        data = event.get('data') or {}
+                        if data.get('prompt_id') == prompt_id:
+                            if event.get('type') == 'progress':
+                                job['progress'] = [data.get('value'), data.get('max')]
+                            elif event.get('type') == 'executing' and data.get('node'):
+                                node = str(data['node'])
+                                job['node'] = NODE_NAMES.get(node, f'узел {node}')
+                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        ws = None
+                except asyncio.TimeoutError:
+                    pass
+            try:
+                async with session.get(f'{COMFY_URL}/history/{prompt_id}', timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    hist = await resp.json()
+            except Exception:
+                await asyncio.sleep(2)
+                continue
+            if prompt_id in hist:
+                entry = hist[prompt_id]
+                if job['status'] == 'cancelled':
+                    return
+                if entry['status']['status_str'] == 'success':
+                    job['status'] = 'done'
+                    final_dir = OUTPUTS/run_name
+                    target_root = Path(job.get('outdir') or OUTPUTS)
+                    try:
+                        if target_root.resolve() != OUTPUTS.resolve():
+                            target_root.mkdir(parents=True, exist_ok=True)
+                            dest = target_root/run_name
+                            if not dest.exists():
+                                await asyncio.to_thread(shutil.move, str(final_dir), str(dest))
+                                final_dir = dest
+                    except Exception as exc:
+                        job['error'] = f'Прогон остался в outputs: перенос в {target_root} не удался ({exc})'
+                    final_dir = final_dir.resolve()
+                    (final_dir/'history.json').write_text(json.dumps(entry, indent=2), encoding='utf-8')
+                    registry_add(run_name, final_dir)
+                    job['mp4'] = f'{final_dir}\\walk_00001_.mp4'
+                    job['suggestion'] = await asyncio.to_thread(suggest_loop, frame_files(run_name))
+                elif job.get('cancelling'):
+                    job['status'] = 'cancelled'
+                else:
+                    job['status'] = 'error'
+                    job['error'] = f"ComfyUI: {entry['status']['status_str']} — см. history.json"
+                job['finished'] = time.time()
+                return
+            try:
+                async with session.get(f'{COMFY_URL}/queue') as resp:
+                    queue = await resp.json()
+                pending = [it[1] for it in queue.get('queue_pending', []) if len(it) > 1]
+                if prompt_id in pending:
+                    job['queue_pos'] = pending.index(prompt_id) + 1
+                else:
+                    job.pop('queue_pos', None)
+            except Exception:
+                pass
+            await asyncio.sleep(1)
+    finally:
+        if ws is not None:
+            await ws.close()
+        await session.close()
+
+async def handle_index(request):
+    return web.Response(text=PAGE, content_type='text/html', charset='utf-8')
+
+async def handle_inputs(request):
+    files = sorted((ROOT/'inputs').glob('*.png'))
+    return web.json_response([f.name for f in files])
+
+async def handle_presets(request):
+    return web.json_response([{'id': p, 'oneshot': p in ONE_SHOT} for p in PRESETS])
+
+async def handle_upload(request):
+    reader = await request.multipart()
+    part = await reader.next()
+    if part is None or not part.name == 'file':
+        raise web.HTTPBadRequest(text='Expected multipart field "file"')
+    name = Path(part.filename or '').name
+    if not name.lower().endswith('.png'):
+        raise web.HTTPBadRequest(text='Только PNG')
+    data = bytearray()
+    while True:
+        chunk = await part.read_chunk(1 << 16)
+        if not chunk:
+            break
+        data.extend(chunk)
+        if len(data) > 64 << 20:
+            raise web.HTTPRequestEntityTooLarge(64 << 20, len(data))
+    dest = ROOT/'inputs'/name
+    dest.write_bytes(bytes(data))
+    from PIL import Image
+    with Image.open(dest) as img:
+        width, height = img.size
+    return web.json_response({'name': name, 'width': width, 'height': height})
+
+async def handle_generate(request):
+    body = await request.json()
+    name = Path(body.get('image', '')).name
+    preset = body.get('preset', 'walk')
+    seed = int(body.get('seed', 19092026))
+    bg = body.get('bg', 'green')
+    outdir = Path(body.get('outdir') or OUTPUTS)
+    if not outdir.is_absolute():
+        outdir = ROOT/outdir
+    try:
+        outdir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise web.HTTPBadRequest(text=f'Папка вывода недоступна: {exc}')
+    if preset not in PRESETS:
+        raise web.HTTPBadRequest(text=f'Неизвестный пресет {preset}')
+    if bg not in CHROMA:
+        raise web.HTTPBadRequest(text=f'Неизвестный цвет фона {bg}')
+    source = ROOT/'inputs'/name
+    if not source.is_file():
+        raise web.HTTPBadRequest(text=f'inputs/{name} не найден')
+    comfy_input = ROOT/'runtime/ComfyUI/input'/name
+    shutil.copy2(source, comfy_input)
+    run_name = f'{source.stem}-{preset}-{seed}'
+    (ROOT/'outputs'/run_name).mkdir(parents=True, exist_ok=True)
+    prompt = (ROOT/'workflows/prompts'/f'{preset}.txt').read_text(encoding='utf-8').replace('{chroma}', CHROMA_TEXT[bg])
+    graph = build_workflow(comfy_input.name, prompt, seed, f'{source.stem}-{preset}', bg)
+    (ROOT/'outputs'/run_name/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')
+    client_id = uuid.uuid4().hex
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f'{COMFY_URL}/prompt', json={'prompt': graph, 'client_id': client_id}) as resp:
+                submitted = await resp.json()
+    except aiohttp.ClientConnectorError:
+        raise web.HTTPServiceUnavailable(text='ComfyUI не запущен — выполните .\\start-comfyui.ps1')
+    if submitted.get('node_errors'):
+        raise web.HTTPBadRequest(text='Валидация не прошла: ' + json.dumps(submitted['node_errors'])[:500])
+    job_id = uuid.uuid4().hex[:12]
+    JOBS[job_id] = {'id': job_id, 'status': 'running', 'node': None, 'error': None, 'progress': None,
+                     'run': run_name, 'mp4': None, 'suggestion': None, 'queue_pos': None,
+                     'image': source.name, 'seed': seed, 'preset': preset, 'outdir': str(outdir),
+                     'thumb': f'inputs/{source.name}', 'prompt_id': submitted['prompt_id'],
+                     'started': time.time(), 'finished': None, 'cancelling': False}
+    asyncio.create_task(track_job(job_id, submitted['prompt_id'], run_name, client_id))
+    return web.json_response({'job': job_id, 'run': run_name})
+
+async def handle_jobs(request):
+    jobs = sorted(JOBS.values(), key=lambda j: j['started'], reverse=True)
+    return web.json_response(jobs)
+
+async def handle_cancel(request):
+    body = await request.json()
+    job = JOBS.get(body.get('job', ''))
+    if not job:
+        raise web.HTTPNotFound(text='Нет такой задачи')
+    if job['status'] != 'running':
+        return web.json_response({'ok': False, 'reason': 'уже завершена'})
+    job['cancelling'] = True
+    job['status'] = 'cancelled'
+    job['finished'] = time.time()
+    try:
+        async with aiohttp.ClientSession() as session:
+            if job.get('queue_pos'):
+                async with session.post(f'{COMFY_URL}/queue', json={'delete': [job['prompt_id']]}):
+                    pass
+            else:
+                async with session.post(f'{COMFY_URL}/interrupt'):
+                    pass
+    except aiohttp.ClientError:
+        pass
+    return web.json_response({'ok': True})
+
+async def handle_clear(request):
+    for key in [k for k, v in JOBS.items() if v['status'] in ('done', 'error', 'cancelled')]:
+        del JOBS[key]
+    return web.json_response({'ok': True})
+
+async def handle_comfy_status(request):
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f'{COMFY_URL}/system_stats', timeout=aiohttp.ClientTimeout(total=3)) as resp:
+                data = await resp.json()
+        return web.json_response({'ok': True, 'version': data.get('system', {}).get('comfyui_version')})
+    except Exception:
+        return web.json_response({'ok': False})
+
+async def handle_runs(request):
+    return web.json_response(list_runs())
+
+async def handle_loop(request):
+    run = request.query.get('run', '')
+    files = frame_files(run)
+    if not files:
+        raise web.HTTPNotFound(text='Прогон не найден')
+    result = await asyncio.to_thread(suggest_loop, files)
+    start, period = result['start'], result['period']
+    return web.json_response({**result,
+        'run': run, 'frames': len(files),
+        'seam_a': f'outputs/{run}/{files[start].name}',
+        'seam_b': f'outputs/{run}/{files[start+period].name}'})
+
+async def handle_export(request):
+    body = await request.json()
+    run = body.get('run', '')
+    name = body.get('name', '')
+    if not safe_name(name) or '..' in name:
+        raise web.HTTPBadRequest(text='Имя экспорта без / \\ : и ведущей точки')
+    files = frame_files(run)
+    if not files:
+        raise web.HTTPNotFound(text='Прогон не найден')
+    out = ROOT/'outputs'/name
+    if out.exists():
+        raise web.HTTPBadRequest(text=f'outputs/{name} уже существует — выберите другое имя')
+    try:
+        meta = await asyncio.to_thread(export, files, int(body['start']), int(body['end']),
+                                       int(body.get('stride', 2)), 24.0, out, body.get('bg', 'green'))
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc))
+    return web.json_response({**meta, 'run': run, 'dir': f'outputs/{name}',
+                              'preview': f'outputs/{name}/walk-preview.webp',
+                              'atlas': f'outputs/{name}/walk-atlas.png'})
+
+async def handle_pick_folder(request):
+    """Native Windows folder picker via a short-lived PowerShell dialog process."""
+    ps = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+          "Add-Type -AssemblyName System.Windows.Forms;"
+          "$owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true;"
+          "$f = New-Object System.Windows.Forms.FolderBrowserDialog;"
+          "$f.Description = 'Папка для генераций анимаций';"
+          "if ($f.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.SelectedPath }")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            'powershell', '-NoProfile', '-STA', '-Command', ps,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=600)
+    except Exception as exc:
+        raise web.HTTPBadRequest(text=f'Диалог не удалось открыть: {exc}')
+    path = out.decode('utf-8', errors='replace').strip()
+    return web.json_response({'path': path or None})
+
+async def handle_open(request):
+    body = await request.json()
+    target = resolve_under(body.get('path', ''))
+    if not target.exists():
+        raise web.HTTPNotFound(text='Путь не найден')
+    folder = target if target.is_dir() else target.parent
+    try:
+        os.startfile(str(folder))  # ShellExecute: opens Explorer on the user's desktop
+    except OSError as exc:
+        raise web.HTTPBadRequest(text=f'Не удалось открыть папку: {exc}')
+    return web.json_response({'opened': str(folder)})
+
+async def handle_file(request):
+    target = resolve_under(request.query.get('p', ''))
+    if not target.is_file():
+        raise web.HTTPNotFound(text='Файл не найден')
+    return web.FileResponse(target, headers={'Content-Type': CONTENT_TYPES.get(target.suffix.lower(), 'application/octet-stream')})
+
+async def on_startup(app):
+    await asyncio.sleep(0.5)
+    webbrowser.open(f'http://127.0.0.1:{PORT}')
+
+PAGE = """<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PNG → Анимация ходьбы</title>
+<style>
+:root { color-scheme: dark;
+  --bg:#0d1117; --panel:#131a26; --panel2:#182131; --border:#232d3f; --input:#1a2230;
+  --accent:#3b82f6; --accent2:#2f6fe0; --danger:#e5484d; --ok:#2f9e6e;
+  --text:#f0f4f8; --muted:#8b95a5; --shadow:0 8px 24px rgba(0,0,0,.35); }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--text);
+  font-family:"Segoe UI",system-ui,sans-serif; font-size:14px; }
+.wrap { max-width:1500px; margin:0 auto; padding:20px 24px 48px; }
+button { font:inherit; cursor:pointer; border:none; border-radius:8px; }
+input, select { font:inherit; background:var(--input); color:var(--text);
+  border:1px solid var(--border); border-radius:8px; padding:8px 10px; outline:none; }
+input:focus, select:focus { border-color:var(--accent); }
+.hidden { display:none !important; }
+
+header { display:flex; align-items:center; justify-content:space-between; margin-bottom:20px; }
+.brand { display:flex; align-items:center; gap:14px; }
+.logo { width:44px; height:44px; border-radius:12px; display:flex; align-items:center; justify-content:center;
+  background:linear-gradient(135deg,#3b82f6,#8b5cf6); color:#fff; font-weight:800; font-size:20px;
+  box-shadow:var(--shadow); }
+h1 { font-size:20px; margin:0; }
+.sub { color:var(--muted); font-size:13px; margin-top:2px; }
+.hdr-actions { display:flex; gap:8px; align-items:center; }
+.btn-ghost { background:transparent; border:1px solid var(--border); color:var(--text); padding:7px 12px; }
+.btn-ghost:hover { background:var(--panel2); }
+.btn-round { width:34px; height:34px; border-radius:50%; background:transparent;
+  border:1px solid var(--border); color:var(--text); font-size:15px; }
+.btn-round:hover { background:var(--panel2); }
+
+.top { display:flex; gap:20px; margin-bottom:20px; align-items:stretch; }
+.panel { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:16px; }
+.preview { width:340px; flex:none; display:flex; flex-direction:column; gap:10px; }
+.checker { position:relative; border-radius:10px; border:1px dashed var(--border);
+  background:repeating-conic-gradient(#1c2536 0 25%, #141b28 0 50%) 0 0/22px 22px;
+  min-height:280px; display:flex; align-items:center; justify-content:center; cursor:pointer;
+  transition:border-color .15s; overflow:hidden; }
+.checker.hover { border-color:var(--accent); }
+.checker img { max-width:100%; max-height:320px; object-fit:contain; }
+.checker .hint { color:var(--muted); text-align:center; padding:20px; line-height:1.5; }
+.checker .close { position:absolute; top:8px; right:8px; width:26px; height:26px; border-radius:50%;
+  background:rgba(13,17,23,.8); color:var(--muted); display:flex; align-items:center; justify-content:center; }
+.btn-outlined { background:var(--panel2); border:1px solid var(--border); color:var(--text);
+  padding:9px 12px; width:100%; }
+.btn-outlined:hover { border-color:var(--accent); }
+.preview select { width:100%; }
+
+.settings { flex:1; }
+.settings h2 { font-size:15px; margin:0 0 12px; }
+.presets { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:10px; margin-bottom:14px; }
+.preset { background:var(--panel2); border:2px solid var(--border); border-radius:10px;
+  padding:10px 12px; text-align:left; color:var(--text); display:flex; flex-direction:column; gap:2px; }
+.preset .ic { font-size:20px; }
+.preset small { color:var(--muted); }
+.preset:hover { border-color:#34507c; }
+.preset.active { border-color:var(--accent); background:#16233c; }
+.form-row { display:flex; gap:14px; flex-wrap:wrap; align-items:flex-end; margin-bottom:12px; }
+.field { display:flex; flex-direction:column; gap:5px; font-size:13px; color:var(--muted); }
+.field select, .field input { min-width:180px; }
+.seedrow { display:flex; gap:6px; }
+.dice { width:38px; background:var(--input); border:1px solid var(--border); border-radius:8px; font-size:16px; }
+.dice:hover { border-color:var(--accent); }
+.btn-primary { background:var(--accent); color:#fff; padding:10px 22px; font-weight:600;
+  box-shadow:0 4px 14px rgba(59,130,246,.35); }
+.btn-primary:hover { background:var(--accent2); }
+.btn-primary:disabled { background:#2a3a51; box-shadow:none; cursor:default; }
+.caption { color:var(--muted); font-size:12.5px; }
+
+.qtabs { display:flex; gap:8px; align-items:center; margin-bottom:12px; }
+.qtab { background:transparent; color:var(--muted); padding:7px 14px; border-radius:8px;
+  border:1px solid transparent; }
+.qtab.active { background:var(--panel2); color:var(--text); border-color:var(--border); }
+.qtab .cnt { background:var(--accent); color:#fff; border-radius:10px; font-size:11px;
+  padding:1px 7px; margin-left:6px; }
+.qtab .cnt.zero { background:var(--panel2); color:var(--muted); }
+.spacer { flex:1; }
+.qrow { display:flex; gap:12px; align-items:center; padding:10px 12px; border:1px solid var(--border);
+  background:var(--panel2); border-radius:10px; margin-bottom:8px; }
+.qrow img { width:52px; height:52px; border-radius:8px; object-fit:cover;
+  background:repeating-conic-gradient(#232d3f 0 25%, #182131 0 50%) 0 0/12px 12px; }
+.qmain { flex:1; min-width:0; }
+.qname { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:flex; align-items:center; gap:8px; }
+.chip { display:inline-flex; align-items:center; gap:4px; background:rgba(59,130,246,.18); color:#9ec1f8;
+  border:1px solid rgba(59,130,246,.45); border-radius:7px; font-size:11.5px; font-weight:600;
+  padding:2px 8px; white-space:nowrap; }
+.chip.one { background:rgba(245,158,11,.14); color:#f0b45c; border-color:rgba(245,158,11,.45); }
+.chip.onthumb { position:absolute; left:8px; top:8px; z-index:2; }
+.chip.intitle { font-size:12.5px; vertical-align:2px; margin-left:8px; }
+.preset .once { float:right; font-size:11px; color:#f0b45c; font-weight:700; }
+.ellip { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; flex:1; }
+.qmeta { color:var(--muted); font-size:12.5px; margin:2px 0 6px; }
+.prog { height:6px; background:#0d1117; border-radius:4px; overflow:hidden; }
+.prog .bar { height:100%; background:var(--accent); border-radius:4px; transition:width .5s; }
+.qstat { color:var(--muted); font-size:12.5px; margin-top:5px; }
+.qstat .err { color:var(--danger); }
+.btn-cancel { background:var(--panel); border:1px solid var(--border); color:var(--danger); padding:7px 12px; }
+.btn-cancel:hover { border-color:var(--danger); }
+.btn-play-sm { background:var(--panel); border:1px solid var(--border); color:var(--text); padding:7px 10px; }
+.btn-play-sm:hover { border-color:var(--accent); }
+.empty { color:var(--muted); text-align:center; padding:22px; }
+
+.res-head { display:flex; justify-content:space-between; align-items:center; margin:26px 0 12px; }
+.res-head h2 { font-size:16px; margin:0; }
+.linkish { background:none; color:var(--accent); padding:4px 8px; }
+.linkish:hover { text-decoration:underline; }
+.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:16px; }
+.rcard { background:var(--panel); border:1px solid var(--border); border-radius:12px; overflow:hidden; }
+.rthumb { position:relative; aspect-ratio:1; background:repeating-conic-gradient(#1c2536 0 25%, #141b28 0 50%) 0 0/20px 20px; }
+.rthumb img { width:100%; height:100%; object-fit:contain; }
+.badge { position:absolute; right:8px; bottom:8px; background:rgba(13,17,23,.85); color:var(--text);
+  font-size:11.5px; padding:2px 7px; border-radius:6px; }
+.rbody { padding:12px; }
+.rtitle-row { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+.rtitle { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.rmenu { position:relative; }
+.rmenu > button { background:none; color:var(--muted); font-size:16px; padding:2px 6px; }
+.rmenu-items { position:absolute; right:0; top:26px; background:var(--panel2); border:1px solid var(--border);
+  border-radius:8px; min-width:180px; z-index:30; box-shadow:var(--shadow); display:none; }
+.rmenu.open .rmenu-items { display:block; }
+.rmenu-items button { display:block; width:100%; text-align:left; background:none; color:var(--text);
+  padding:8px 12px; }
+.rmenu-items button:hover { background:var(--panel); }
+.rmeta { color:var(--muted); font-size:12.5px; margin:6px 0 10px; line-height:1.45; }
+.rbtns { display:flex; gap:8px; }
+.rbtns .btn-primary { flex:1; padding:8px; font-size:13px; box-shadow:none; }
+.btn-re { background:var(--panel2); border:1px solid var(--border); color:var(--text); padding:8px 10px; }
+.btn-re:hover { border-color:var(--accent); }
+
+#loopPanel { margin-top:26px; }
+.loopgrid { display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end; }
+.seam { display:flex; gap:10px; margin:12px 0; }
+.seam img { width:210px; border-radius:6px;
+  background:repeating-conic-gradient(#232d3f 0 25%, #182131 0 50%) 0 0/16px 16px; }
+img.wide { width:420px; border-radius:6px;
+  background:repeating-conic-gradient(#232d3f 0 25%, #182131 0 50%) 0 0/16px 16px; }
+.path { font-family:Consolas,monospace; font-size:12.5px; color:#8fd0a8; word-break:break-all; }
+.note { color:var(--muted); font-size:13px; }
+
+.modal { position:fixed; inset:0; background:rgba(5,8,14,.72); display:flex;
+  align-items:center; justify-content:center; z-index:50; }
+.mbox { background:var(--panel); border:1px solid var(--border); border-radius:14px;
+  padding:18px; max-width:560px; width:min(92vw,560px); box-shadow:var(--shadow); }
+.mbox h3 { margin:0 0 10px; font-size:16px; }
+.mbox video { width:100%; border-radius:10px; background:#000; }
+.mrow { display:flex; gap:10px; justify-content:space-between; align-items:center; margin-top:12px; }
+.mclose { position:sticky; float:right; background:none; color:var(--muted); font-size:18px; }
+.mbox ul { margin:8px 0; padding-left:20px; line-height:1.6; color:var(--text); }
+.mbox .kv { color:var(--muted); line-height:1.7; }
+.spin { display:inline-block; width:13px; height:13px; border:2px solid var(--accent);
+  border-top-color:transparent; border-radius:50%; animation:r .9s linear infinite;
+  vertical-align:-2px; margin-right:6px; }
+@keyframes r { to { transform:rotate(360deg); } }
+</style></head><body>
+<div class="wrap">
+
+<header>
+  <div class="brand">
+    <div class="logo">A</div>
+    <div>
+      <h1>PNG → Анимация ходьбы</h1>
+      <div class="sub">HunyuanVideo 1.5 · 480×480 · 97 кадров · хромакей-фон → прозрачность</div>
+    </div>
+  </div>
+  <div class="hdr-actions">
+    <button class="btn-ghost" id="btnSettings">⚙ Настройки</button>
+    <button class="btn-round" id="btnHelp">?</button>
+  </div>
+</header>
+
+<section class="top">
+  <div class="panel preview">
+    <div class="checker" id="drop">
+      <div class="hint" id="dropHint">Перетащите PNG персонажа<br>с прозрачным фоном<br>или кликните для выбора</div>
+      <img id="charImg" class="hidden" alt="персонаж">
+      <button class="close hidden" id="charClear" title="Убрать">×</button>
+    </div>
+    <input type="file" id="file" accept="image/png" class="hidden">
+    <button class="btn-outlined" id="btnReplace">🖼 Заменить изображение</button>
+    <select id="existing"><option value="">…или выбрать из готовых в inputs</option></select>
+  </div>
+
+  <div class="panel settings">
+    <h2>Настройки анимации</h2>
+    <div class="presets" id="presets"></div>
+    <div class="form-row">
+      <label class="field">Размер кадра
+        <select disabled><option>480 × 480 (1:1)</option></select></label>
+      <label class="field">Количество кадров
+        <select disabled><option>97 (рекомендуется)</option></select></label>
+      <label class="field">цвет фона
+        <select id="bgSel">
+          <option value="green" selected>🟢 Зелёный</option>
+          <option value="blue">🔵 Синий</option>
+          <option value="magenta">🟣 Пурпурный</option>
+        </select></label>
+      <label class="field">Seed (опционально)
+        <span class="seedrow">
+          <input id="seed" type="number" value="19092026" style="width:120px">
+          <button class="dice" id="dice" title="Случайный seed">🎲</button>
+        </span></label>
+      <button class="btn-primary" id="go" disabled>▶ Добавить в очередь</button>
+    </div>
+    <div class="form-row">
+      <label class="field" style="flex:1;min-width:300px">папка вывода
+        <span class="seedrow" style="flex:1">
+          <input id="outDir" style="flex:1;min-width:240px" title="Куда переносить готовые прогоны">
+          <button class="dice" id="pickDir" title="Выбрать папку">📂</button>
+        </span></label>
+    </div>
+    <div class="caption">Задача будет поставлена в очередь; ходьба/бег/стояние — циклы, атака/урон/смерть — одноразовые. Прогон создаётся в outputs и по готовности переносится в выбранную папку.</div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="qtabs">
+    <button class="qtab active" id="tabQueue">🕐 Очередь <span class="cnt zero" id="cntQueue">0</span></button>
+    <button class="qtab" id="tabDone">✓ Готово <span class="cnt zero" id="cntDone">0</span></button>
+    <span class="spacer"></span>
+    <button class="btn-ghost" id="btnClear">🗑 Очистить завершённые</button>
+  </div>
+  <div id="queueList"></div>
+</section>
+
+<div class="res-head">
+  <h2>Последние результаты</h2>
+  <button class="linkish" id="showAll">Показать все →</button>
+</div>
+<div class="grid" id="resGrid"></div>
+
+<section class="panel hidden" id="loopPanel">
+  <h2 style="margin:0 0 10px;font-size:15px">Игровой цикл и экспорт · <span id="loopRunName" style="color:var(--muted);font-weight:400"></span></h2>
+  <div id="loopSuggest" class="qstat"></div>
+  <div class="seam">
+    <div><div class="note" id="seamALabel">первый кадр цикла</div><img id="seamA"></div>
+    <div><div class="note" id="seamBLabel">кадр сразу после цикла (должен совпадать)</div><img id="seamB"></div>
+  </div>
+  <div class="loopgrid">
+    <label class="field">start <input id="expStart" type="number" style="width:90px"></label>
+    <label class="field">end <input id="expEnd" type="number" style="width:90px"></label>
+    <label class="field">шаг (2 → 12 fps) <input id="expStride" type="number" value="2" style="width:80px"></label>
+    <label class="field">имя экспорта <input id="expName" style="width:220px"></label>
+    <button class="btn-primary" id="expGo">Экспортировать цикл</button>
+  </div>
+  <div class="qstat" id="expStatus"></div>
+  <div id="expResult" class="hidden" style="margin-top:12px">
+    <img class="wide" id="expPreview"><br>
+    <img class="wide" id="expAtlas" style="margin-top:10px">
+    <div style="margin-top:8px">
+      <button class="btn-ghost" id="expOpen">Открыть папку</button>
+      <span class="path" id="expPath" style="margin-left:10px"></span></div>
+  </div>
+</section>
+
+</div>
+
+<div class="modal hidden" id="playerModal">
+  <div class="mbox">
+    <button class="mclose" data-close>×</button>
+    <h3 id="playerTitle"></h3>
+    <video id="playerVideo" controls loop autoplay muted playsinline></video>
+    <div class="mrow">
+      <span class="path" id="playerPath"></span>
+      <button class="btn-ghost" id="playerOpen">Открыть папку</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal hidden" id="helpModal">
+  <div class="mbox">
+    <button class="mclose" data-close>×</button>
+    <h3>Как пользоваться</h3>
+    <ul>
+      <li>Перетащите PNG персонажа с прозрачным фоном (или выберите из inputs).</li>
+      <li>Выберите пресет анимации, при желании — seed, и нажмите «Добавить в очередь».</li>
+      <li>Генерация занимает 1–2 минуты; прогресс виден в очереди.</li>
+      <li>В результатах: ▶ — посмотреть видео, ↻ — повторить с теми же настройками.</li>
+      <li>«Игровой цикл…» в меню карточки — подобрать зацикленный диапазон и экспортировать прозрачные кадры и атлас.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="modal hidden" id="settingsModal">
+  <div class="mbox">
+    <button class="mclose" data-close>×</button>
+    <h3>Настройки</h3>
+    <div class="kv" id="settingsBody"></div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const PRESET_RU = {idle:'Стояние', walk:'Ходьба', run:'Бег', attack:'Атака', hit:'Урон', death:'Смерть',
+                   jump:'Прыжок', fall:'Падение', block:'Блок', cast:'Каст', dash:'Рывок', crouch:'Присед', spawn:'Появление',
+                   victory:'Победа', swim:'Плавание'};
+const PRESET_ICON = {idle:'🧍', walk:'🚶', run:'🏃', attack:'⚔️', hit:'💥', death:'💀',
+                     jump:'🦘', fall:'🪂', block:'🛡️', cast:'✨', dash:'💨', crouch:'🧎', spawn:'🌀',
+                     victory:'🏆', swim:'🏊'};
+const PRESET_DESC = {idle:'дыхание, лёгкое покачивание', walk:'шаги на месте, цикл', run:'быстрый бег, цикл',
+                     attack:'один удар, без повтора', hit:'реакция на урон, без повтора', death:'падение, лежит в конце',
+                     jump:'один прыжок вверх', fall:'падение с машущими руками, цикл', block:'защитная стойка, цикл',
+                     cast:'произнесение заклинания', dash:'быстрый выпад вперёд', crouch:'сесть и сидеть, цикл',
+                     spawn:'выход снизу в кадр, однократно', victory:'победный танец, цикл', swim:'гребки на месте, цикл'};
+let oneshotIds = new Set();
+let currentImage = null, preset = 'walk', tab = 'queue', selected = null, selectedBg = 'green', showAll = false;
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (!r.ok) throw new Error((await r.text()) || r.statusText);
+  return r.json();
+}
+function esc(s) { const d = document.createElement('div'); d.textContent = s ?? ''; return d.innerHTML; }
+function fileUrl(rel) { return '/files?p=' + encodeURIComponent(rel); }
+function openFolder(path) {
+  api('/api/open', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ path }) })
+    .catch(e => alert('Не удалось открыть папку: ' + e.message));
+}
+function fmtDate(iso) {
+  const [d, t] = iso.split(' ');
+  const [y, m, day] = d.split('-');
+  const months = ['янв.','февр.','мар.','апр.','мая','июн.','июля','авг.','сент.','окт.','нояб.','дек.'];
+  return `${+day} ${months[+m - 1]} ${y}, ${t}`;
+}
+function fmtEta(secs) {
+  if (secs < 90) return `~${Math.max(5, Math.round(secs / 5) * 5)} сек`;
+  return `~${Math.ceil(secs / 60)} мин`;
+}
+
+async function loadInputs() {
+  const names = await api('/api/inputs');
+  $('existing').innerHTML = '<option value="">…или выбрать из готовых в inputs</option>' +
+    names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+}
+async function loadPresets() {
+  const list = await api('/api/presets');
+  oneshotIds = new Set(list.filter(p => p.oneshot).map(p => p.id));
+  $('presets').innerHTML = list.map(p => `
+    <button class="preset${p.id === preset ? ' active' : ''}" data-preset="${esc(p.id)}">
+      <span class="ic">${PRESET_ICON[p.id] || '🎬'} ${p.oneshot ? '<span class="once">1×</span>' : ''}</span>
+      <span>${PRESET_RU[p.id] || p.id}</span>
+      <small>${PRESET_DESC[p.id] || ''}</small>
+    </button>`).join('');
+  $('presets').querySelectorAll('.preset').forEach(b => b.onclick = () => {
+    preset = b.dataset.preset;
+    $('presets').querySelectorAll('.preset').forEach(x => x.classList.toggle('active', x === b));
+  });
+}
+function presetChip(p, cls) {
+  const one = oneshotIds.has(p);
+  return `<span class="chip${one ? ' one' : ''}${cls ? ' ' + cls : ''}">${PRESET_ICON[p] || '🎬'} ${PRESET_RU[p] || p}</span>`;
+}
+
+function setImage(name) {
+  currentImage = name;
+  if (name) {
+    $('charImg').src = fileUrl('inputs/' + name);
+    $('charImg').classList.remove('hidden');
+    $('charClear').classList.remove('hidden');
+    $('dropHint').classList.add('hidden');
+  } else {
+    $('charImg').classList.add('hidden');
+    $('charClear').classList.add('hidden');
+    $('dropHint').classList.remove('hidden');
+    $('existing').value = '';
+  }
+  $('go').disabled = !currentImage;
+}
+$('drop').onclick = e => { if (e.target.id !== 'charClear') $('file').click(); };
+$('btnReplace').onclick = () => $('file').click();
+$('charClear').onclick = e => { e.stopPropagation(); setImage(null); };
+$('file').onchange = e => e.target.files[0] && upload(e.target.files[0]);
+$('drop').ondragover = e => { e.preventDefault(); $('drop').classList.add('hover'); };
+$('drop').ondragleave = () => $('drop').classList.remove('hover');
+$('drop').ondrop = e => { e.preventDefault(); $('drop').classList.remove('hover'); upload(e.dataTransfer.files[0]); };
+$('existing').onchange = () => setImage($('existing').value || null);
+
+async function upload(file) {
+  if (!file.name.toLowerCase().endsWith('.png')) { alert('Нужен PNG'); return; }
+  const fd = new FormData(); fd.append('file', file);
+  try {
+    const info = await api('/api/upload', { method: 'POST', body: fd });
+    setImage(info.name);
+    loadInputs().then(() => $('existing').value = info.name);
+  } catch (e) { alert('Ошибка загрузки: ' + e.message); }
+}
+
+$('dice').onclick = () => { $('seed').value = Math.floor(Math.random() * 1e8); };
+$('outDir').value = localStorage.getItem('outDir') || 'outputs';
+$('pickDir').onclick = async () => {
+  $('pickDir').disabled = true;
+  $('pickDir').textContent = '⏳';
+  try {
+    const r = await api('/api/pick-folder', { method: 'POST' });
+    if (r.path) { $('outDir').value = r.path; localStorage.setItem('outDir', r.path); }
+  } catch (e) { alert('Не удалось открыть диалог: ' + e.message); }
+  $('pickDir').disabled = false;
+  $('pickDir').textContent = '📂';
+};
+$('go').onclick = async () => {
+  if (!currentImage) return;
+  $('go').disabled = true;
+  const outdir = $('outDir').value.trim() || 'outputs';
+  localStorage.setItem('outDir', outdir);
+  try {
+    const res = await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ image: currentImage, seed: +$('seed').value || 0, preset, bg: $('bgSel').value, outdir }) });
+    tab = 'queue'; syncTabs(); pollJobs(); loadRuns();
+  } catch (e) { alert(e.message); }
+  $('go').disabled = !currentImage;
+};
+
+function syncTabs() {
+  $('tabQueue').classList.toggle('active', tab === 'queue');
+  $('tabDone').classList.toggle('active', tab === 'done');
+}
+$('tabQueue').onclick = () => { tab = 'queue'; syncTabs(); renderJobs(); };
+$('tabDone').onclick = () => { tab = 'done'; syncTabs(); renderJobs(); };
+$('btnClear').onclick = async () => { await api('/api/clear', {method:'POST'}); renderJobs(); };
+
+let lastJobs = [];
+let lastDoneCount = -1;
+async function pollJobs() {
+  try {
+    lastJobs = await api('/api/jobs'); renderJobs();
+    const done = lastJobs.filter(j => j.status !== 'running').length;
+    if (done !== lastDoneCount) { lastDoneCount = done; loadRuns(); }
+  } catch (e) {}
+}
+setInterval(pollJobs, 1500);
+
+function renderJobs() {
+  const active = lastJobs.filter(j => j.status === 'running');
+  const finished = lastJobs.filter(j => j.status !== 'running');
+  $('cntQueue').textContent = active.length;
+  $('cntQueue').classList.toggle('zero', !active.length);
+  $('cntDone').textContent = finished.length;
+  $('cntDone').classList.toggle('zero', !finished.length);
+  const list = tab === 'queue' ? active : finished;
+  if (!list.length) {
+    $('queueList').innerHTML = `<div class="empty">${tab === 'queue' ? 'Очередь пуста' : 'Пока ничего не завершено в этой сессии — результаты всех прогонов ниже'}</div>`;
+    return;
+  }
+  $('queueList').innerHTML = list.map(j => {
+    const meta = `480×480 · 97 кадров · seed: ${j.seed}`;
+    const pct = j.progress && j.progress[1] ? Math.round(j.progress[0] / j.progress[1] * 100) : null;
+    const elapsed = (Date.now() / 1000 - j.started);
+    let stat, bar = '';
+    if (j.status === 'running') {
+      if (pct !== null) {
+        bar = `<div class="prog"><div class="bar" style="width:${pct}%"></div></div>`;
+        stat = `Генерация... ${pct}% · ${fmtEta(elapsed * (100 - pct) / Math.max(pct, 1))}`;
+      } else if (j.queue_pos) {
+        stat = `🕐 В очереди (позиция ${j.queue_pos})`;
+      } else {
+        bar = `<div class="prog"><div class="bar" style="width:8%"></div></div>`;
+        stat = `<span class="spin"></span>${esc(j.node || 'Подготовка...')}`;
+      }
+    } else if (j.status === 'done') { stat = '✓ Готово'; }
+    else if (j.status === 'cancelled') { stat = 'Отменено'; }
+    else { stat = `<span class="err">${esc(j.error || 'Ошибка')}</span>`; }
+    const actions = j.status === 'running'
+      ? `<button class="btn-cancel" data-cancel="${j.id}">⏹ Отменить</button>`
+      : (j.mp4 ? `<button class="btn-play-sm" data-play="${esc(j.mp4)}|${esc(j.run)}|${esc(j.preset)}">▶</button>
+                 <button class="btn-play-sm" data-loop="${esc(j.run)}|${esc(j.preset)}">🗡</button>` : '');
+    return `<div class="qrow">
+      <img src="${fileUrl(j.thumb)}" alt="">
+      <div class="qmain">
+        <div class="qname">${presetChip(j.preset)}<span class="ellip" title="${esc(j.run)}">${esc(j.run)}</span></div>
+        <div class="qmeta">${meta}</div>
+        ${bar}
+        <div class="qstat">${stat}</div>
+      </div>
+      <div style="display:flex;gap:6px">${actions}</div>
+    </div>`;
+  }).join('');
+  $('queueList').querySelectorAll('[data-cancel]').forEach(b =>
+    b.onclick = () => api('/api/cancel', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ job: b.dataset.cancel })}).then(pollJobs));
+  $('queueList').querySelectorAll('[data-play]').forEach(b =>
+    b.onclick = () => { const [mp4, name, p] = b.dataset.play.split('|'); playVideo(name, mp4, p); });
+  $('queueList').querySelectorAll('[data-loop]').forEach(b =>
+    b.onclick = () => { const [run, p] = b.dataset.loop.split('|'); selectRun(run, p); });
+}
+
+let lastRuns = [];
+async function loadRuns() {
+  try { lastRuns = await api('/api/runs'); renderRuns(); } catch (e) {}
+}
+$('showAll').onclick = () => { showAll = !showAll; renderRuns();
+  $('showAll').textContent = showAll ? 'Показать последние ↓' : 'Показать все →'; };
+
+function renderRuns() {
+  const runs = showAll ? lastRuns : lastRuns.slice(0, 6);
+  $('resGrid').innerHTML = runs.map(r => `
+    <div class="rcard">
+      <div class="rthumb">${r.preset ? presetChip(r.preset, 'onthumb') : ''}<img src="${fileUrl(r.reference)}" loading="lazy" alt=""><span class="badge">0:04</span></div>
+      <div class="rbody">
+        <div class="rtitle-row">
+          <div class="rtitle" title="${esc(r.name)}">${esc(r.name)}</div>
+          <div class="rmenu">
+            <button title="меню">⋯</button>
+            <div class="rmenu-items">
+              <button data-loop="${esc(r.name)}|${esc(r.preset || '')}">🗡 Игровой цикл…</button>
+              <button data-folder="${esc(r.mp4 || '')}">📂 Открыть папку</button>
+            </div>
+          </div>
+        </div>
+        <div class="rmeta">${fmtDate(r.modified)}<br>480×480 · 97 кадров</div>
+        <div class="rbtns">
+          ${r.mp4 ? `<button class="btn-primary" data-play="${esc(r.mp4)}|${esc(r.name)}|${esc(r.preset || '')}">▶ Воспроизвести</button>` : ''}
+          <button class="btn-re" data-rerun="${esc(r.name)}" ${r.image ? '' : 'disabled title="исходный PNG не найден"'}>↻</button>
+        </div>
+      </div>
+    </div>`).join('');
+  $('resGrid').querySelectorAll('[data-play]').forEach(b =>
+    b.onclick = () => { const [mp4, name, p] = b.dataset.play.split('|'); playVideo(name, mp4, p); });
+  $('resGrid').querySelectorAll('[data-rerun]').forEach(b =>
+    b.onclick = () => rerun(b.dataset.rerun));
+  $('resGrid').querySelectorAll('[data-folder]').forEach(b =>
+    b.onclick = () => b.dataset.folder && openFolder(b.dataset.folder));
+  $('resGrid').querySelectorAll('[data-loop]').forEach(b =>
+    b.onclick = () => { const [run, p] = b.dataset.loop.split('|'); selectRun(run, p); });
+  $('resGrid').querySelectorAll('.rmenu > button').forEach(b =>
+    b.onclick = e => { e.stopPropagation(); b.parentElement.classList.toggle('open'); });
+}
+document.addEventListener('click', e => {
+  if (!e.target.closest('.rmenu')) document.querySelectorAll('.rmenu.open').forEach(m => m.classList.remove('open'));
+});
+
+async function rerun(runName) {
+  const r = lastRuns.find(x => x.name === runName);
+  if (!r || !r.image) return;
+  try {
+    await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ image: r.image, seed: r.seed ?? 0, preset: r.preset || 'walk',
+                             bg: r.bg || 'green', outdir: r.dir || 'outputs' }) });
+    tab = 'queue'; syncTabs(); pollJobs();
+  } catch (e) { alert(e.message); }
+}
+
+function playVideo(name, mp4, presetId) {
+  $('playerTitle').innerHTML = esc(name) + (presetId ? presetChip(presetId, 'intitle') : '');
+  $('playerVideo').src = fileUrl(mp4);
+  $('playerVideo').poster = fileUrl(mp4.replace(/[^\\/]*\.mp4$/, 'reference_00001_.png'));
+  $('playerPath').textContent = mp4;
+  $('playerOpen').onclick = () => openFolder(mp4);
+  $('playerModal').classList.remove('hidden');
+  $('playerVideo').play().catch(() => {});
+}
+document.querySelectorAll('[data-close]').forEach(b =>
+  b.onclick = () => b.closest('.modal').classList.add('hidden'));
+document.querySelectorAll('.modal').forEach(m =>
+  m.addEventListener('click', e => { if (e.target === m) m.classList.add('hidden'); }));
+$('btnHelp').onclick = () => $('helpModal').classList.remove('hidden');
+$('btnSettings').onclick = async () => {
+  $('settingsModal').classList.remove('hidden');
+  $('settingsBody').textContent = 'Проверяю ComfyUI…';
+  const st = await api('/api/comfy-status').catch(() => ({ ok: false }));
+  const comfy = st.ok ? '✓ запущен (v' + esc(st.version) + ')' : '✗ не запущен — выполните start-comfyui.ps1';
+  $('settingsBody').innerHTML =
+    'ComfyUI: ' + comfy + '<br>' +
+    'UI: start-ui.ps1 · http://127.0.0.1:8788<br>' +
+    'Персонажи: inputs\\ · Результаты: outputs\\<br>' +
+    'Пресеты: workflows\\prompts\\*.txt (свой пресет = новый txt-файл)';
+};
+
+async function selectRun(run, presetHint) {
+  selected = run;
+  selectedBg = lastRuns.find(r => r.name === run)?.bg || 'green';
+  $('loopPanel').classList.remove('hidden');
+  $('loopRunName').textContent = run;
+  $('expResult').classList.add('hidden');
+  $('expStatus').textContent = '';
+  $('loopPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const frames = lastRuns.find(r => r.name === run)?.frames ?? 97;
+  const oneShot = presetHint ? oneshotIds.has(presetHint)
+    : new RegExp('-(' + [...oneshotIds].join('|') + ')-').test(run);
+  if (oneShot) {
+    $('loopSuggest').innerHTML = 'Одноразовая анимация (без цикла): обычно экспортируют весь диапазон, лишние кадры в конце обрезайте по факту. Показаны первый и последний кадры — для контроля.';
+    $('seamALabel').textContent = 'первый кадр';
+    $('seamBLabel').textContent = 'последний кадр';
+    $('seamA').src = fileUrl(`outputs/${run}/frame_00001_.png`);
+    $('seamB').src = fileUrl(`outputs/${run}/frame_${String(frames).padStart(5, '0')}_.png`);
+    $('expStart').value = 0; $('expEnd').value = frames;
+    $('expName').value = run.replace(/-\d+$/, '') + '-loop';
+    return;
+  }
+  $('loopSuggest').innerHTML = '<span class="spin"></span>Ищу период цикла…';
+  try {
+    const s = await api('/api/loop?run=' + encodeURIComponent(run));
+    $('loopSuggest').innerHTML =
+      `Предложение: период <b>${s.period}</b> кадров (${(s.period / 24).toFixed(2)} с), ` +
+      `шов ${s.seam.toFixed(1)} — кадры ${s.start + 1} и ${s.start + s.period + 1}. ` +
+      `Сравните картинки: позы должны совпадать. Альтернативы: ` +
+      s.runners.map(r => `период ${r.period} с кадра ${r.start + 1} (${r.seam})`).join(', ');
+    $('seamALabel').textContent = 'первый кадр цикла';
+    $('seamBLabel').textContent = 'кадр сразу после цикла (должен совпадать)';
+    $('seamA').src = fileUrl(s.seam_a);
+    $('seamB').src = fileUrl(s.seam_b);
+    $('expStart').value = s.start; $('expEnd').value = s.start + s.period;
+    $('expName').value = run.replace(/-\d+$/, '') + '-loop';
+  } catch (e) {
+    $('loopSuggest').innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  }
+}
+
+$('expGo').onclick = async () => {
+  if (!selected) return;
+  $('expGo').disabled = true;
+  $('expStatus').innerHTML = '<span class="spin"></span>Экспорт…';
+  try {
+    const res = await api('/api/export', { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ run: selected, start: +$('expStart').value, end: +$('expEnd').value,
+                             stride: +$('expStride').value, name: $('expName').value,
+                             bg: selectedBg || 'green' }) });
+    $('expStatus').textContent = `Готово: ${res.frames} кадров, ${res.fps} fps`;
+    $('expPreview').src = fileUrl(res.preview);
+    $('expAtlas').src = fileUrl(res.atlas);
+    $('expPath').textContent = res.dir;
+    $('expOpen').onclick = () => openFolder(res.dir);
+    $('expResult').classList.remove('hidden');
+  } catch (e) {
+    $('expStatus').innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  }
+  $('expGo').disabled = false;
+};
+
+loadPresets(); loadInputs(); pollJobs(); loadRuns();
+</script>
+</body></html>"""
+
+def main():
+    app = web.Application()
+    app.router.add_get('/', handle_index)
+    app.router.add_get('/api/inputs', handle_inputs)
+    app.router.add_get('/api/presets', handle_presets)
+    app.router.add_post('/api/upload', handle_upload)
+    app.router.add_post('/api/generate', handle_generate)
+    app.router.add_get('/api/jobs', handle_jobs)
+    app.router.add_post('/api/cancel', handle_cancel)
+    app.router.add_post('/api/clear', handle_clear)
+    app.router.add_post('/api/pick-folder', handle_pick_folder)
+    app.router.add_get('/api/comfy-status', handle_comfy_status)
+    app.router.add_get('/api/runs', handle_runs)
+    app.router.add_get('/api/loop', handle_loop)
+    app.router.add_post('/api/export', handle_export)
+    app.router.add_post('/api/open', handle_open)
+    app.router.add_get('/files', handle_file)
+    app.on_startup.append(on_startup)
+    print(f'UI: http://127.0.0.1:{PORT}', flush=True)
+    web.run_app(app, host='127.0.0.1', port=PORT, print=None)
+
+if __name__ == '__main__':
+    main()
