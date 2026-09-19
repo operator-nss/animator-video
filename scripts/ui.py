@@ -525,7 +525,14 @@ body { margin:0; background:var(--bg); color:var(--text);
 .wrap { flex:1; min-width:0; }
 .shell { display:flex; gap:18px; max-width:1500px; margin:0 auto; padding:20px 24px 48px; align-items:flex-start; }
 .side { width:250px; flex:none; background:var(--panel); border:1px solid var(--border); border-radius:12px;
-  padding:12px; position:sticky; top:20px; max-height:calc(100vh - 40px); overflow:auto; }
+  padding:12px; position:sticky; top:20px; max-height:calc(100vh - 40px); overflow:auto;
+  display:flex; flex-direction:column; }
+.side-list { flex:1; }
+.side-foot { border-top:1px solid var(--border); margin-top:8px; padding-top:8px; }
+.apitem { display:flex; align-items:center; gap:8px; padding:8px 10px; border-radius:8px; cursor:pointer;
+  color:var(--muted); font-size:13px; font-weight:600; }
+.apitem:hover { background:var(--panel2); color:var(--text); }
+.apitem.active { background:#16233c; box-shadow:inset 0 0 0 1px var(--accent); color:var(--text); }
 .side-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; }
 .side-title { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.5px; }
 .icobtn { width:30px; height:30px; background:var(--panel2); border:1px solid var(--border);
@@ -545,8 +552,20 @@ body { margin:0; background:var(--bg); color:var(--text);
 .cname { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .cedit { visibility:hidden; background:none; border:none; font-size:11px; cursor:pointer; opacity:.8; }
 .citem:hover .cedit, .citem.active .cedit { visibility:visible; }
-.crumb { color:var(--muted); font-size:13px; padding:6px 2px; }
-.crumb b { color:var(--text); }
+.proj-head { display:flex; align-items:center; gap:12px; margin-bottom:14px; flex-wrap:wrap; }
+.proj-head h2 { margin:0; font-size:17px; }
+.chatsec { margin-bottom:20px; }
+.chathead { display:flex; align-items:center; gap:8px; margin-bottom:8px; cursor:pointer; }
+.chathead h3 { margin:0; font-size:14px; font-weight:600; }
+.chathead .cnt2 { color:var(--muted); font-size:12.5px; }
+.chathead .dot { width:9px; height:9px; border-radius:50%; background:var(--ok); }
+.chathead .hbtn { background:none; border:none; font-size:12px; cursor:pointer; opacity:.75; padding:2px 4px; }
+.chathead .hbtn:hover { opacity:1; }
+.chatrow { display:flex; gap:12px; overflow-x:auto; padding-bottom:8px; }
+.chatrow .rcard { width:225px; flex:none; }
+.chatempty { color:var(--muted); font-size:13px; padding:14px; border:1px dashed var(--border); border-radius:10px; }
+.projlabel { color:var(--muted); font-size:12.5px; text-transform:uppercase; letter-spacing:.5px;
+  margin:4px 0 8px; }
 .chatbar-row { display:flex; align-items:center; gap:10px; margin-bottom:14px; flex-wrap:wrap; }
 .chatbar { display:flex; gap:6px; flex-wrap:wrap; flex:1; }
 .chip2 { background:var(--panel2); border:1px solid var(--border); color:var(--text); border-radius:10px;
@@ -723,7 +742,10 @@ img.wide { width:420px; border-radius:6px;
     <span class="side-title">Проекты</span>
     <button class="icobtn" id="projAdd" title="Новый проект">＋</button>
   </div>
-  <div id="projList"></div>
+  <div class="side-list" id="projList"></div>
+  <div class="side-foot">
+    <div class="apitem" id="allProjects">📋 ВСЕ ПРОЕКТЫ</div>
+  </div>
 </aside>
 <main class="wrap">
 
@@ -741,10 +763,11 @@ img.wide { width:420px; border-radius:6px;
   </div>
 </header>
 
-<section class="panel chatbar-row">
-  <span class="crumb" id="crumb"></span>
+<section class="proj-head">
+  <h2 id="projTitle"></h2>
+  <span class="note" id="genTarget"></span>
   <span style="flex:1"></span>
-  <button class="btn-ghost" id="allChats" title="Показать генерации всех чатов">📋 Все чаты</button>
+  <button class="btn-ghost" id="chatAdd2">＋ Новый чат</button>
 </section>
 
 <section class="top">
@@ -965,23 +988,16 @@ async function loadTree(keepSelection = true) {
 
 function renderNav() {
   $('projList').innerHTML = tree.projects.map(p => `
-    <div class="pgroup" data-p="${esc(p.id)}">
-      <div class="pitem${p.id === curProject ? ' active' : ''}" data-p="${esc(p.id)}" title="${esc(p.name)}">
-        <span class="pname">${esc(p.name)}</span>
-        <button class="padd" title="Добавить чат">＋</button>
-        <button class="pedit" title="Переименовать проект">✏️</button>
-      </div>
-      ${p.id === curProject ? `<div class="chats">` + p.chats.map(c => `
-        <div class="citem${c.id === curChat ? ' active' : ''}" data-c="${esc(c.id)}" title="${esc(c.name)}">
-          <span class="cname">${esc(c.name)}</span>
-          <button class="cedit" title="Переименовать чат">✏️</button>
-        </div>`).join('') + `</div>` : ''}
+    <div class="pitem${!viewAllChats && p.id === curProject ? ' active' : ''}" data-p="${esc(p.id)}" title="${esc(p.name)}">
+      <span class="pname">${esc(p.name)}</span>
+      <button class="padd" title="Добавить чат">＋</button>
+      <button class="pedit" title="Переименовать проект">✏️</button>
     </div>`).join('') || '<div class="note" style="padding:8px 10px">Проектов нет — создайте первый</div>';
+  $('allProjects').classList.toggle('active', viewAllChats);
   const proj = tree.projects.find(p => p.id === curProject);
   const chat = proj && proj.chats.find(c => c.id === curChat);
-  $('crumb').innerHTML = proj ? `<b>${esc(proj.name)}</b>${chat ? ' → <b>' + esc(chat.name) + '</b>' : ''}` : '';
-  $('allChats').style.borderColor = viewAllChats ? 'var(--accent)' : '';
-  $('allChats').textContent = viewAllChats ? '📋 Все чаты ✓' : '📋 Все чаты';
+  $('projTitle').textContent = viewAllChats ? 'Все проекты' : (proj ? proj.name : '');
+  $('genTarget').innerHTML = (!viewAllChats && chat) ? 'генерация → <b>' + esc(chat.name) + '</b>' : '';
 }
 
 $('projAdd').onclick = async () => {
@@ -991,50 +1007,45 @@ $('projAdd').onclick = async () => {
   curProject = proj.id; curChat = null; await loadTree(); loadRuns();
 };
 $('projList').addEventListener('click', async e => {
-  const citem = e.target.closest('.citem');
   const pitem = e.target.closest('.pitem');
-  if (!citem && !pitem) return;
-  if (pitem) {
-    const proj = tree.projects.find(x => x.id === pitem.dataset.p);
-    if (e.target.closest('.padd')) {
-      const name = await askName('Новый чат в «' + (proj ? proj.name : '') + '»', '');
-      if (name && proj) {
-        const chat = await api('/api/chats', {method:'POST', headers:{'Content-Type':'application/json'},
-          body: JSON.stringify({project: proj.id, name})});
-        curProject = proj.id; curChat = chat.id; viewAllChats = false;
-        await loadTree(); loadRuns();
-      }
-      return;
+  if (!pitem) return;
+  const proj = tree.projects.find(x => x.id === pitem.dataset.p);
+  if (e.target.closest('.padd')) {
+    const name = await askName('Новый чат в «' + (proj ? proj.name : '') + '»', '');
+    if (name && proj) {
+      const chat = await api('/api/chats', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({project: proj.id, name})});
+      curProject = proj.id; curChat = chat.id; viewAllChats = false;
+      await loadTree(); loadRuns();
     }
-    if (e.target.closest('.pedit')) {
-      const name = await askName('Переименовать проект', proj ? proj.name : '');
-      if (name && proj && name !== proj.name) {
-        await api('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'},
-          body: JSON.stringify({kind: 'project', project: proj.id, name})});
-      }
-      await loadTree(); return;
-    }
-    curProject = pitem.dataset.p; curChat = null; viewAllChats = false;
-    localStorage.setItem('proj', curProject);
-    await loadTree(); loadRuns();
     return;
   }
-  const proj = tree.projects.find(x => x.id === curProject) || tree.projects.find(x => x.chats.some(c => c.id === citem.dataset.c));
-  if (e.target.closest('.cedit')) {
-    const chat = proj && proj.chats.find(c => c.id === citem.dataset.c);
-    const name = await askName('Переименовать чат', chat ? chat.name : '');
-    if (name && chat && name !== chat.name) {
+  if (e.target.closest('.pedit')) {
+    const name = await askName('Переименовать проект', proj ? proj.name : '');
+    if (name && proj && name !== proj.name) {
       await api('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({kind: 'chat', project: proj.id, chat: chat.id, name})});
+        body: JSON.stringify({kind: 'project', project: proj.id, name})});
     }
-    await loadTree(); return;
+    await loadTree(); renderNav(); return;
   }
-  curProject = proj ? proj.id : null; curChat = citem.dataset.c; viewAllChats = false;
-  localStorage.setItem('proj', curProject || '');
+  curProject = pitem.dataset.p; viewAllChats = false;
+  const chats = proj ? proj.chats : [];
+  if (!chats.some(c => c.id === curChat)) curChat = chats.length ? chats[0].id : null;
+  localStorage.setItem('proj', curProject);
   localStorage.setItem('chat', curChat || '');
-  renderNav(); loadRuns();
+  await loadTree(); loadRuns();
 });
-$('allChats').onclick = () => { viewAllChats = !viewAllChats; renderNav(); loadRuns(); };
+$('allProjects').onclick = () => { viewAllChats = true; renderNav(); loadRuns(); };
+$('chatAdd2').onclick = async () => {
+  const proj = tree.projects.find(p => p.id === curProject);
+  if (!proj) return alert('Сначала создайте проект');
+  const name = await askName('Новый чат в «' + proj.name + '»', '');
+  if (!name) return;
+  const chat = await api('/api/chats', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({project: curProject, name})});
+  curChat = chat.id;
+  await loadTree(); loadRuns();
+};
 
 async function loadInputs() {
   const names = await api('/api/inputs');
@@ -1240,14 +1251,7 @@ function fmtDur(frames, fps) {
   const s = frames / (fps || 24);
   return `0:${String(Math.max(1, Math.round(s))).padStart(2, '0')}`;
 }
-function visibleRuns() {
-  if (viewAllChats) return lastRuns;
-  return lastRuns.filter(r => r.project === curProject && r.chat === curChat);
-}
-function renderRuns() {
-  const src = visibleRuns();
-  const runs = showAll ? src : src.slice(0, 6);
-  $('resGrid').innerHTML = runs.map(r => `
+function runCard(r) { return `
     <div class="rcard">
       <div class="rthumb">${r.preset ? presetChip(r.preset, 'onthumb') : ''}${r.loop ? '<span class="chip onthumb" style="left:auto;right:8px">🔁</span>' : ''}<img src="${fileUrl(r.reference)}" loading="lazy" alt=""><span class="badge">${fmtDur(r.frames, r.fps)}</span></div>
       <div class="rbody">
@@ -1267,19 +1271,57 @@ function renderRuns() {
           <button class="btn-re" data-rerun="${esc(r.name)}" ${r.image ? '' : 'disabled title="исходный PNG не найден"'}>↻</button>
         </div>
       </div>
-    </div>`).join('');
-  if (!runs.length && !showAll) {
-    $('resGrid').innerHTML = `<div class="empty" style="grid-column:1/-1">${viewAllChats ? 'Генераций пока нет' : 'В этом чате пока нет генераций — сгенерируйте первую выше, она появится здесь'}</div>`;
-    return;
+    </div>`;
+}
+
+function renderRuns() {
+  const projs = viewAllChats ? tree.projects : tree.projects.filter(p => p.id === curProject);
+  let html = '';
+  for (const proj of projs) {
+    if (viewAllChats) html += `<div class="projlabel">${esc(proj.name)}</div>`;
+    for (const c of proj.chats) {
+      const runs = lastRuns.filter(r => r.project === proj.id && r.chat === c.id);
+      html += `<div class="chatsec" data-chat="${esc(c.id)}" data-proj="${esc(proj.id)}">
+        <div class="chathead" title="Сделать активным чатом для генерации">
+          ${(!viewAllChats && c.id === curChat) ? '<span class="dot" title="Активный чат — генерация идёт сюда"></span>' : ''}
+          <h3>${esc(c.name)}</h3><span class="cnt2">${runs.length || ''}</span>
+          <button class="hbtn ced" title="Переименовать чат">✏️</button>
+        </div>
+        <div class="chatrow">${runs.map(runCard).join('') ||
+          '<div class="chatempty">пусто — кликните по заголовку чата (станет активным) и сгенерируйте выше</div>'}</div>
+      </div>`;
+    }
   }
-  $('resGrid').querySelectorAll('[data-play]').forEach(b =>
-    b.onclick = () => { const [mp4, name, p] = b.dataset.play.split('|'); playVideo(name, mp4, p); });
-  $('resGrid').querySelectorAll('[data-rerun]').forEach(b =>
-    b.onclick = () => rerun(b.dataset.rerun));
-  $('resGrid').querySelectorAll('[data-folder]').forEach(b =>
-    b.onclick = () => b.dataset.folder && openFolder(b.dataset.folder));
-  $('resGrid').querySelectorAll('[data-loop]').forEach(b =>
-    b.onclick = () => { const [run, p] = b.dataset.loop.split('|'); selectRun(run, p); });
+  if (viewAllChats) {
+    const un = lastRuns.filter(r => !r.project || !r.chat);
+    if (un.length) html += `<div class="projlabel">Без проекта</div><div class="chatsec"><div class="chatrow">${un.map(runCard).join('')}</div></div>`;
+  }
+  $('resGrid').innerHTML = html || '<div class="empty">Создайте проект и чат, затем сгенерируйте первую анимацию</div>';
+  bindRunCards();
+}
+
+function bindRunCards() {
+  $('resGrid').querySelectorAll('.chathead').forEach(h => h.onclick = async e => {
+    const sec = h.closest('.chatsec');
+    if (e.target.closest('.ced')) {
+      const proj = tree.projects.find(p => p.id === sec.dataset.proj);
+      const chat = proj && proj.chats.find(c => c.id === sec.dataset.chat);
+      const name = await askName('Переименовать чат', chat ? chat.name : '');
+      if (name && chat && name !== chat.name) {
+        await api('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({kind: 'chat', project: proj.id, chat: chat.id, name})});
+      }
+      await loadTree(); renderNav(); loadRuns(); return;
+    }
+    curProject = sec.dataset.proj; curChat = sec.dataset.chat; viewAllChats = false;
+    localStorage.setItem('proj', curProject); localStorage.setItem('chat', curChat);
+    renderNav(); loadRuns();
+  });
+  const bind = (sel, fn) => $('resGrid').querySelectorAll(sel).forEach(b => b.onclick = e => { e.stopPropagation(); fn(b); });
+  bind('[data-play]', b => { const [mp4, name, p] = b.dataset.play.split('|'); playVideo(name, mp4, p); });
+  bind('[data-rerun]', b => rerun(b.dataset.rerun));
+  bind('[data-folder]', b => b.dataset.folder && openFolder(b.dataset.folder));
+  bind('[data-loop]', b => { const [run, p] = b.dataset.loop.split('|'); selectRun(run, p); });
   $('resGrid').querySelectorAll('.rmenu > button').forEach(b =>
     b.onclick = e => { e.stopPropagation(); b.parentElement.classList.toggle('open'); });
 }
