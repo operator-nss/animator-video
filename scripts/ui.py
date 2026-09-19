@@ -281,6 +281,16 @@ async def handle_project_create(request):
     save_projects(data)
     return web.json_response(proj)
 
+async def handle_project_delete(request):
+    body = await request.json()
+    data = load_projects()
+    before = len(data['projects'])
+    data['projects'] = [p for p in data['projects'] if p['id'] != body.get('project')]
+    if len(data['projects']) == before:
+        raise web.HTTPNotFound(text='Проект не найден')
+    save_projects(data)
+    return web.json_response({'ok': True})
+
 async def handle_chat_create(request):
     body = await request.json()
     data = load_projects()
@@ -1109,7 +1119,7 @@ function renderProjects() {
     document.querySelectorAll('.pmenu.open').forEach(m => m.remove());
     const menu = document.createElement('div');
     menu.className = 'pmenu open';
-    menu.innerHTML = '<button data-a="rename">✏️ Переименовать</button>';
+    menu.innerHTML = '<button data-a="rename">✏️ Переименовать</button><button data-a="delete">🗑 Удалить</button>';
     b.appendChild(menu);
     menu.querySelector('[data-a="rename"]').onclick = async ev => {
       ev.stopPropagation();
@@ -1119,6 +1129,19 @@ function renderProjects() {
       if (name && proj && name !== proj.name) {
         await api('/api/rename', {method:'POST', headers:{'Content-Type':'application/json'},
           body: JSON.stringify({kind: 'project', project: proj.id, name})});
+      }
+      await loadTree(); loadRuns();
+    };
+    menu.querySelector('[data-a="delete"]').onclick = async ev => {
+      ev.stopPropagation();
+      menu.remove();
+      const proj = tree.projects.find(x => x.id === b.dataset.menu);
+      if (!proj || !confirm('Удалить проект «' + proj.name + '»? Файлы генераций останутся — прогоны будут видны в «Без проекта».')) return;
+      await api('/api/project-delete', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({project: proj.id})});
+      if (curProject === proj.id) {
+        curProject = null; curChat = null;
+        localStorage.removeItem('proj'); localStorage.removeItem('chat');
       }
       await loadTree(); loadRuns();
     };
@@ -1441,6 +1464,7 @@ def main():
     app.router.add_get('/', handle_index)
     app.router.add_get('/api/tree', handle_tree)
     app.router.add_post('/api/projects', handle_project_create)
+    app.router.add_post('/api/project-delete', handle_project_delete)
     app.router.add_post('/api/chats', handle_chat_create)
     app.router.add_post('/api/rename', handle_rename)
     app.router.add_get('/api/inputs', handle_inputs)
