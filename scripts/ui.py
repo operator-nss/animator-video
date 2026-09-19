@@ -503,6 +503,9 @@ input[type="range"]::-webkit-slider-thumb { -webkit-appearance:none; width:16px;
 .slider .sval { font-size:12.5px; color:var(--text); background:var(--panel2); border:1px solid var(--border);
   border-radius:6px; padding:1px 8px; font-weight:600; white-space:nowrap; }
 .slider .sname { font-size:13px; color:var(--muted); }
+.chkrow { display:flex; align-items:center; gap:6px; color:var(--text); font-size:13px;
+  background:var(--input); border:1px solid var(--border); border-radius:8px; padding:0 10px; white-space:nowrap; }
+.chkrow input { min-width:auto; }
 .seg { display:flex; background:var(--input); border:1px solid var(--border); border-radius:8px; padding:3px; gap:3px; }
 .seg button { flex:1; background:transparent; color:var(--muted); padding:6px 10px; border-radius:6px; font-size:13px; }
 .seg button.active { background:var(--accent); color:#fff; }
@@ -648,10 +651,11 @@ img.wide { width:420px; border-radius:6px;
         </span></label>
     </div>
     <div class="form-row">
-      <label class="field">Seed (опционально)
+      <label class="field">Seed
         <span class="seedrow">
           <input id="seed" type="number" value="19092026" style="width:120px">
-          <button class="dice" id="dice" title="Случайный seed">🎲</button>
+          <button class="dice" id="dice" title="Случайное значение в поле">🎲</button>
+          <label class="chkrow"><input type="checkbox" id="seedRnd" checked> случайный</label>
         </span></label>
       <button class="btn-primary" id="go" disabled>▶ Добавить в очередь</button>
     </div>
@@ -849,6 +853,13 @@ async function upload(file) {
 }
 
 $('dice').onclick = () => { $('seed').value = Math.floor(Math.random() * 1e8); };
+function syncSeed() {
+  const rnd = $('seedRnd').checked;
+  $('seed').disabled = rnd;
+  $('dice').disabled = rnd;
+}
+$('seedRnd').onchange = syncSeed;
+syncSeed();
 let bgVal = 'green';
 $('bgSeg').querySelectorAll('button').forEach(b => b.onclick = () => {
   bgVal = b.dataset.bg;
@@ -893,7 +904,9 @@ $('go').onclick = async () => {
   localStorage.setItem('outDir', outdir);
   try {
     const res = await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ image: currentImage, seed: +$('seed').value || 0, preset, bg: bgVal,
+      body: JSON.stringify({ image: currentImage,
+                             seed: $('seedRnd').checked ? Math.floor(Math.random() * 1e8) : (+$('seed').value || 0),
+                             preset, bg: bgVal,
                              length: durFrames(), fps: durFrames() / +$('lengthSel').value,
                              loop: $('loopChk').checked, outdir }) });
     tab = 'queue'; syncTabs(); pollJobs(); loadRuns();
