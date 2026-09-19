@@ -71,7 +71,7 @@ if __name__ == '__main__':
     parser.add_argument('--prompt', type=Path, default=None, help='Override preset with a custom prompt file')
     parser.add_argument('--bg', choices=sorted(CHROMA), default='green', help='Chroma-key background color')
     parser.add_argument('--length', type=int, default=97, help='Frames, 4k+1 (49=2s, 73=3s, 97=4s, 121=5s)')
-    parser.add_argument('--fps', type=int, default=24, help='Output video fps (playback speed)')
+    parser.add_argument('--fps', type=float, default=24.0, help='Output video fps (playback speed)')
     parser.add_argument('--loop', action='store_true', help='Pin the last frame to the start image (custom node)')
     parser.add_argument('--seed', type=int, default=19092026)
     parser.add_argument('--url', default='http://127.0.0.1:8188')

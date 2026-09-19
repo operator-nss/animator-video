@@ -262,11 +262,11 @@ async def handle_generate(request):
     seed = int(body.get('seed', 19092026))
     bg = body.get('bg', 'green')
     length = int(body.get('length', 97))
-    fps = int(body.get('fps', 24))
+    fps = round(float(body.get('fps', 24)), 3)
     loop = bool(body.get('loop', False))
     if (length - 1) % 4 or not 9 <= length <= 16384:
         raise web.HTTPBadRequest(text='Число кадров должно быть 4k+1 (49, 73, 97, 121)')
-    if not 1 <= fps <= 60:
+    if not 1 <= fps <= 120:
         raise web.HTTPBadRequest(text='fps от 1 до 60')
     outdir = Path(body.get('outdir') or OUTPUTS)
     if not outdir.is_absolute():
@@ -631,12 +631,8 @@ img.wide { width:420px; border-radius:6px;
     <div class="presets" id="presets"></div>
     <div class="form-row">
       <div class="slider">
-        <div class="srow"><span class="sname">длительность</span><span class="sval" id="lengthVal">97 кадров · 4.04 с</span></div>
-        <input type="range" id="lengthSel" min="13" max="121" step="12" value="97">
-      </div>
-      <div class="slider">
-        <div class="srow"><span class="sname">fps видео</span><span class="sval" id="fpsVal">24</span></div>
-        <input type="range" id="fpsSel" min="6" max="48" step="1" value="24">
+        <div class="srow"><span class="sname">длительность</span><span class="sval" id="lengthVal">4 с</span></div>
+        <input type="range" id="lengthSel" min="1" max="5" step="1" value="4">
       </div>
       <div class="slider" style="min-width:150px">
         <div class="srow"><span class="sname">цвет фона</span></div>
@@ -666,7 +662,7 @@ img.wide { width:420px; border-radius:6px;
           <button class="dice" id="pickDir" title="Выбрать папку">📂</button>
         </span></label>
     </div>
-    <div class="caption">Задача будет поставлена в очередь; ходьба/бег/стояние — циклы, атака/урон/смерть — одноразовые. Прогон создаётся в outputs и по готовности переносится в выбранную папку. fps меняет скорость воспроизведения готового видео (генерация всегда 24 к/с). Модель генерирует только 4k+1 кадров, поэтому длительность не круглая: например, 25 кадров = 1.04 с.</div>
+    <div class="caption">Задача будет поставлена в очередь; ходьба/бег/стояние — циклы, атака/урон/смерть — одноразовые. Прогон создаётся в outputs и по готовности переносится в выбранную папку. Длительность — ровно целые секунды: fps готового видео подбирается автоматически (24–25), генерация всегда 24 к/с.</div>
   </div>
 </section>
 
@@ -869,13 +865,12 @@ function bindRange(el, badge, fmt) {
 }
 function setRange(id, v) { const el = $(id); el.value = v; el.dispatchEvent(new Event('input')); }
 bindRange($('lengthSel'), null, null);
-bindRange($('fpsSel'), $('fpsVal'), v => String(v));
+function durFrames() { return +$('lengthSel').value * 24 + 1; }
 function updLen() {
-  const v = +$('lengthSel').value, f = +$('fpsSel').value;
-  $('lengthVal').textContent = v + ' кадров · ' + (v / f).toFixed(2) + ' с при ' + f + ' fps';
+  const d = +$('lengthSel').value, frames = durFrames();
+  $('lengthVal').textContent = d + ' с · ' + frames + ' кадров · ' + (frames / d).toFixed(2) + ' fps';
 }
 $('lengthSel').addEventListener('input', updLen);
-$('fpsSel').addEventListener('input', updLen);
 updLen();
 bindRange($('expStart'), $('expStartVal'), v => 'от ' + v);
 bindRange($('expEnd'), $('expEndVal'), v => 'до ' + v);
@@ -899,7 +894,7 @@ $('go').onclick = async () => {
   try {
     const res = await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ image: currentImage, seed: +$('seed').value || 0, preset, bg: bgVal,
-                             length: +$('lengthSel').value, fps: +$('fpsSel').value,
+                             length: durFrames(), fps: durFrames() / +$('lengthSel').value,
                              loop: $('loopChk').checked, outdir }) });
     tab = 'queue'; syncTabs(); pollJobs(); loadRuns();
   } catch (e) { alert(e.message); }
@@ -938,7 +933,7 @@ function renderJobs() {
     return;
   }
   $('queueList').innerHTML = list.map(j => {
-    const meta = `${j.length ?? 97} кадров · ${j.fps ?? 24} fps${j.loop ? ' · 🔁' : ''} · seed: ${j.seed}`;
+    const meta = `${j.length ?? 97} кадров · ${+((j.fps ?? 24)).toFixed(2)} fps${j.loop ? ' · 🔁' : ''} · seed: ${j.seed}`;
     const pct = j.progress && j.progress[1] ? Math.round(j.progress[0] / j.progress[1] * 100) : null;
     const elapsed = (Date.now() / 1000 - j.started);
     let stat, bar = '';
@@ -1006,7 +1001,7 @@ function renderRuns() {
             </div>
           </div>
         </div>
-        <div class="rmeta">${fmtDate(r.modified)}<br>480×480 · ${r.frames} кадров · ${r.fps ?? 24} fps${r.loop ? ' · зациклено' : ''}</div>
+        <div class="rmeta">${fmtDate(r.modified)}<br>480×480 · ${r.frames} кадров · ${+((r.fps ?? 24)).toFixed(2)} fps${r.loop ? ' · зациклено' : ''}</div>
         <div class="rbtns">
           ${r.mp4 ? `<button class="btn-primary" data-play="${esc(r.mp4)}|${esc(r.name)}|${esc(r.preset || '')}">▶ Воспроизвести</button>` : ''}
           <button class="btn-re" data-rerun="${esc(r.name)}" ${r.image ? '' : 'disabled title="исходный PNG не найден"'}>↻</button>
