@@ -840,7 +840,7 @@ img.wide { width:420px; border-radius:6px;
   </div>
   <div class="clist" id="chatList"></div>
   <div class="side-foot">
-    <button class="allbtn" id="allProjects">📋 Показать все проекты</button>
+    <button class="allbtn" id="allProjects">Показать все проекты</button>
   </div>
 </aside>
 <main class="wrap">
