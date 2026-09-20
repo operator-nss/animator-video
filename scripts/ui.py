@@ -979,7 +979,7 @@ select option { background-color:#1a2230; color:#f0f4f8; }
 .res-head h2 { font-size:16px; margin:0; }
 .linkish { background:none; color:var(--accent); padding:4px 8px; }
 .linkish:hover { text-decoration:underline; }
-.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:16px; }
+.grid { display:block; }
 .rcard { background:var(--panel); border:1px solid var(--border); border-radius:12px; overflow:hidden; }
 .rthumb { position:relative; aspect-ratio:1; background:repeating-conic-gradient(#1c2536 0 25%, #141b28 0 50%) 0 0/20px 20px; }
 .rthumb img { width:100%; height:100%; object-fit:contain; }
