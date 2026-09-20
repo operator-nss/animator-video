@@ -2538,10 +2538,27 @@ function initModeChooser() {
   $('modeHost').value = (location.hostname === '127.0.0.1' || location.hostname === 'localhost')
     ? '' : location.hostname;
   return new Promise(resolve => {
-    $('modeLocal').onclick = () => {
-      localStorage.setItem('srvBase', '');
-      $('modeModal').classList.add('hidden');
-      location.reload();
+    $('modeLocal').onclick = async () => {
+      const si = await fetch('/api/server-info').then(r => r.ok ? r.json() : null).catch(() => null);
+      const go = () => {
+        localStorage.setItem('srvBase', '');
+        $('modeModal').classList.add('hidden');
+        location.reload();
+      };
+      if (!(si && si.pin && si.pin_value)) { go(); return; }
+      let box = document.getElementById('modeLocalPin');
+      if (!box) {
+        box = document.createElement('div');
+        box.id = 'modeLocalPin';
+        box.style.cssText = 'margin-top:10px;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--panel)';
+        box.innerHTML = '<div class="note" style="margin-bottom:4px">PIN для подключения с других устройств (например, с мака):</div>' +
+          '<div style="font-size:26px;font-weight:700;letter-spacing:4px">' + esc(si.pin_value) + '</div>' +
+          '<div class="note" style="margin:6px 0 10px">Запишите его — потом он в ⚙ Настройках и обновляется кнопкой 🔄.</div>' +
+          '<button class="btn-primary" id="modeLocalGo">Понятно, продолжить</button>';
+        document.getElementById('modeLocal').appendChild(box);
+        document.getElementById('modeLocalGo').onclick = go;
+        box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
     };
     $('modeScan').onclick = async () => {
       $('modeScan').disabled = true;
