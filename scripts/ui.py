@@ -64,6 +64,17 @@ def pin_token():
     return hashlib.sha256(('animator:' + pin).encode()).hexdigest()
 
 @web.middleware
+async def cors_middleware(request, handler):
+    if request.method == 'OPTIONS':
+        resp = web.Response(status=204)
+    else:
+        resp = await handler(request)
+    resp.headers['Access-Control-Allow-Origin'] = '*'
+    resp.headers['Access-Control-Allow-Methods'] = 'GET,POST,OPTIONS'
+    resp.headers['Access-Control-Allow-Headers'] = 'Content-Type,X-Auth'
+    return resp
+
+@web.middleware
 async def auth_middleware(request, handler):
     if not server_pin():
         return await handler(request)
@@ -1279,6 +1290,17 @@ img.wide { width:420px; border-radius:6px;
 .mbox { background:var(--panel); border:1px solid var(--border); border-radius:14px;
   padding:18px; max-width:560px; width:min(92vw,560px); box-shadow:var(--shadow); }
 .mbox h3 { margin:0 0 10px; font-size:16px; }
+.modegrid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+@media (max-width:560px) { .modegrid { grid-template-columns:1fr; } }
+.modecard { display:flex; flex-direction:column; gap:8px; text-align:left; padding:18px 16px;
+  background:var(--panel2); border:2px solid var(--border); border-radius:14px; cursor:pointer;
+  color:var(--text); font:inherit; }
+.modecard:hover { border-color:var(--accent); }
+.modecard.remote { cursor:default; }
+.mc-ic { font-size:30px; }
+.mc-t { font-size:17px; font-weight:650; }
+.mc-d { font-size:13px; color:var(--muted); }
+.moderow { display:flex; gap:8px; margin-top:6px; }
 .mbox table { table-layout:fixed; }
 .mbox td { overflow-wrap:anywhere; }
 .mbox video { width:100%; border-radius:10px; background:#000; }
@@ -1468,6 +1490,29 @@ img.wide { width:420px; border-radius:6px;
   </div>
 </div>
 
+<div class="modal hidden" id="modeModal" style="z-index:250">
+  <div class="mbox" style="max-width:520px;width:92vw">
+    <h3>Где генерировать анимации?</h3>
+    <div class="modegrid">
+      <button class="modecard" id="modeLocal">
+        <span class="mc-ic">🖥</span>
+        <span class="mc-t">Этот компьютер</span>
+        <span class="mc-d">Генерация на этом ПК — нужна видеокарта NVIDIA</span>
+      </button>
+      <div class="modecard remote">
+        <span class="mc-ic">🔗</span>
+        <span class="mc-t">Другой компьютер</span>
+        <span class="mc-d">Подключиться к ПК с видеокартой</span>
+        <div class="moderow">
+          <input id="modeHost" placeholder="192.168.1.122" style="flex:1">
+          <button class="btn-primary" id="modeConnect">Подключить</button>
+        </div>
+        <div class="qstat"><span class="err" id="modeErr"></span></div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="modal hidden" id="pinModal" style="z-index:300">
   <div class="mbox" style="max-width:340px;width:90vw">
     <h3>Подключение к серверу</h3>
@@ -1534,10 +1579,11 @@ let currentImage = null, preset = 'walk', tab = 'queue', selected = null, select
 let tree = {projects: []}, curProject = null, curChat = null, viewAllChats = false;
 
 let authToken = localStorage.getItem('authToken') || '';
+let BASE = localStorage.getItem('srvBase') || '';
 async function api(path, opts) {
   opts = opts || {};
   opts.headers = Object.assign({}, opts.headers, authToken ? {'X-Auth': authToken} : {});
-  const r = await fetch(path, opts);
+  const r = await fetch(BASE + path, opts);
   if (r.status === 401) { authToken = ''; localStorage.removeItem('authToken'); await askPin(); throw new Error('Нужен PIN'); }
   if (!r.ok) throw new Error((await r.text()) || r.statusText);
   return r.json();
@@ -1553,7 +1599,7 @@ function askPin() {
       const pin = $('pinInput').value.trim();
       if (!pin) return;
       try {
-        const r = await fetch('/api/auth', {method:'POST', headers:{'Content-Type':'application/json'},
+        const r = await fetch(BASE + '/api/auth', {method:'POST', headers:{'Content-Type':'application/json'},
           body: JSON.stringify({pin})});
         if (!r.ok) { $('pinErr').textContent = 'Неверный PIN'; return; }
         authToken = (await r.json()).token;
@@ -1567,7 +1613,7 @@ function askPin() {
   });
 }
 function esc(s) { const d = document.createElement('div'); d.textContent = s ?? ''; return d.innerHTML; }
-function fileUrl(rel) { return '/files?p=' + encodeURIComponent(rel); }
+function fileUrl(rel) { return BASE + '/files?p=' + encodeURIComponent(rel); }
 let REMOTE = false;
 function runNameOf(path) {
   const BS = String.fromCharCode(92);
@@ -1577,7 +1623,7 @@ function runNameOf(path) {
   return run;
 }
 function downloadZip(run) {
-  fetch('/api/run-zip?run=' + encodeURIComponent(run), {headers: authToken ? {'X-Auth': authToken} : {}})
+  fetch(BASE + '/api/run-zip?run=' + encodeURIComponent(run), {headers: authToken ? {'X-Auth': authToken} : {}})
     .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.blob(); })
     .then(b => { const a = document.createElement('a'); a.href = URL.createObjectURL(b);
       a.download = run + '.zip'; document.body.appendChild(a); a.click(); a.remove();
@@ -2180,7 +2226,7 @@ $('btnHelp').onclick = () => $('helpModal').classList.remove('hidden');
 $('btnSettings').onclick = async () => {
   $('settingsModal').classList.remove('hidden');
   $('settingsBody').textContent = 'Проверяю ComfyUI…';
-  const si = await fetch('/api/server-info').then(r => r.ok ? r.json() : {}).catch(() => ({}));
+  const si = await fetch(BASE + '/api/server-info').then(r => r.ok ? r.json() : {}).catch(() => ({}));
   const st = await api('/api/comfy-status').catch(() => ({ ok: false }));
   const comfy = st.ok ? '✓ запущен (v' + esc(st.version) + ')' : '✗ не запущен — выполните start-comfyui.ps1';
   $('settingsBody').innerHTML =
@@ -2188,9 +2234,12 @@ $('btnSettings').onclick = async () => {
     'UI: start-ui.ps1 · http://127.0.0.1:8788<br>' +
     'Персонажи: inputs\\ · Результаты: outputs\\<br>' +
     'Пресеты: workflows\\prompts\\*.txt (свой пресет = новый txt-файл)' +
+    '<br><br><button class="btn-ghost" id="switchSrv" style="padding:5px 10px">🔄 Сменить компьютер генерации</button>' +
     (si.pin_value ? '<br><br>PIN для подключения с других устройств: <b style="font-size:20px;letter-spacing:3px">' + esc(si.pin_value) + '</b> ' +
       '<button class="btn-ghost" id="pinRotate" style="padding:5px 10px">🔄 Обновить</button>' +
       '<div class="note" style="margin-top:6px">PIN виден только с этого компьютера. После обновления подключённые устройства спросят новый PIN.</div>' : '');
+  const sw = document.getElementById('switchSrv');
+  if (sw) sw.onclick = () => { localStorage.removeItem('srvBase'); location.reload(); };
   const rot = document.getElementById('pinRotate');
   if (rot) rot.onclick = async () => {
     try { await api('/api/pin/rotate', {method:'POST'}); $('btnSettings').click(); $('btnSettings').click(); }
@@ -2397,7 +2446,7 @@ function renderSetup(r, st) {
 }
 async function initServerBadge() {
   try {
-    const r = await fetch('/api/server-info').then(x => x.ok ? x.json() : null);
+    const r = await fetch(BASE + '/api/server-info').then(x => x.ok ? x.json() : null);
     if (!r) return;
     REMOTE = r.remote_client;
     const b = $('srvBadge');
@@ -2408,7 +2457,36 @@ async function initServerBadge() {
     b.title = (r.comfy ? 'ComfyUI готов' : 'ComfyUI не отвечает') + (r.models_ok ? ' · модели на месте' : ' · модели не найдены');
   } catch (e) {}
 }
-initServerBadge().then(() => { checkSetup(); loadTree(false).then(loadRuns()); });
+function initModeChooser() {
+  if (localStorage.getItem('srvBase') !== null) return Promise.resolve();
+  $('modeModal').classList.remove('hidden');
+  $('modeHost').value = (location.hostname === '127.0.0.1' || location.hostname === 'localhost')
+    ? '' : location.hostname;
+  return new Promise(resolve => {
+    $('modeLocal').onclick = () => {
+      localStorage.setItem('srvBase', '');
+      $('modeModal').classList.add('hidden');
+      location.reload();
+    };
+    $('modeConnect').onclick = async () => {
+      const host = $('modeHost').value.trim().replace(/^https?:\/\//, '').replace(/:\d+$/, '');
+      if (!host) { $('modeErr').textContent = 'Введите адрес'; return; }
+      $('modeErr').textContent = '';
+      const base = 'http://' + host + ':8788';
+      try {
+        const ctrl = new AbortController();
+        setTimeout(() => ctrl.abort(), 4000);
+        const resp = await fetch(base + '/api/server-info', {signal: ctrl.signal});
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        localStorage.setItem('srvBase', base);
+        localStorage.removeItem('authToken');
+        $('modeModal').classList.add('hidden');
+        location.reload();
+      } catch (e) { $('modeErr').textContent = 'Не удалось подключиться: ' + e.message; }
+    };
+  });
+}
+initModeChooser().then(() => initServerBadge()).then(() => { checkSetup(); loadTree(false).then(loadRuns()); });
 loadPresets(); loadInputs(); pollJobs();
 </script>
 </body></html>"""
@@ -2445,6 +2523,7 @@ def main():
     app.router.add_get('/files', handle_file)
     app.on_startup.append(on_startup)
     app.middlewares.append(auth_middleware)
+    app.middlewares.append(cors_middleware)
     print(f'UI: http://127.0.0.1:{PORT}', flush=True)
     print(f'UI: http://127.0.0.1:{PORT} (LAN: http://{socket.gethostbyname(socket.gethostname())}:{PORT})', flush=True)
     print(f'PIN для подключения из сети: {ensure_pin()}', flush=True)
