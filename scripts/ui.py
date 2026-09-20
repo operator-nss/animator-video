@@ -1517,6 +1517,7 @@ img.wide { width:420px; border-radius:6px;
   <div class="mbox" style="max-width:340px;width:90vw">
     <h3>Подключение к серверу</h3>
     <div class="note" style="margin-bottom:8px">Введите PIN-код сервера</div>
+    <div class="note" id="pinHint" style="margin-bottom:8px;color:var(--muted)"></div>
     <input id="pinInput" type="password" style="width:100%" autocomplete="off">
     <div class="qstat"><span class="err" id="pinErr"></span></div>
     <div class="mrow"><span></span><button class="btn-primary" id="pinOk">Войти</button></div>
@@ -1595,6 +1596,12 @@ function askPin() {
     $('pinErr').textContent = '';
     $('pinModal').classList.remove('hidden');
     setTimeout(() => $('pinInput').focus(), 50);
+    fetch(BASE + '/api/server-info').then(r => r.ok ? r.json() : null).then(si => {
+      if (si && si.pin_value)
+        $('pinHint').innerHTML = 'Вы за серверной машиной — текущий PIN: <b style="font-size:19px;letter-spacing:2px">' + esc(si.pin_value) + '</b>';
+      else if (si)
+        $('pinHint').textContent = 'PIN показан на компьютере-сервере: ⚙ Настройки';
+    }).catch(() => {});
     $('pinOk').onclick = async () => {
       const pin = $('pinInput').value.trim();
       if (!pin) return;
