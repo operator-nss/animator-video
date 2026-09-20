@@ -42,50 +42,155 @@ MODELS = [
     ('clip_vision', 'sigclip_vision_patch14_384.safetensors'),
     ('vae', 'hunyuanvideo15_vae_fp16.safetensors'),
 ]
-SETUP = {'running': False, 'done': False, 'error': None, 'files': {}, 'lines': []}
+SETUP = {'running': False, 'done': False, 'error': None, 'step': None,
+         'steps': {}, 'lines': []}
 
-def setup_line(line):
+def setup_log(line):
     line = line.strip()
-    if not line:
-        return
-    SETUP['lines'] = (SETUP['lines'] + [line])[-40:]
+    if line:
+        SETUP['lines'] = (SETUP['lines'] + [line])[-60:]
+
+def setup_parse(line):
     if line.startswith('Downloading '):
-        name = line.split('Downloading ', 1)[1].rssplit(':', 1)[0] if False else line.split('Downloading ', 1)[1].split(':')[0]
-        SETUP['files'][name] = {'state': 'downloading', 'pct': 0}
+        name = line.split('Downloading ', 1)[1].split(':')[0]
+        SETUP['steps'].setdefault('models', {})['file:' + name] = 0
     elif line.startswith('Verified '):
-        SETUP['files'][line.split('Verified ', 1)[1]] = {'state': 'done', 'pct': 100}
+        SETUP['steps'].setdefault('models', {})['file:' + line.split('Verified ', 1)[1]] = 100
     elif ' chunks' in line and ':' in line:
         head, tail = line.rsplit(':', 1)
         name = head.strip().removesuffix('.partial')
         try:
             done, total = tail.strip().split(' ')[0].split('/')
-            pct = round(int(done) / max(int(total), 1) * 100)
-            SETUP['files'][name] = {'state': 'downloading', 'pct': pct}
+            SETUP['steps'].setdefault('models', {})['file:' + name] = round(int(done) / max(int(total), 1) * 100)
         except Exception:
             pass
 
-async def setup_download_task():
-    SETUP.update({'running': True, 'done': False, 'error': None, 'files': {}, 'lines': []})
+async def run_step(step_id, label, args, cwd=None, timeout=7200):
+    SETUP['steps'][step_id] = 'run'
+    SETUP['step'] = label
+    setup_log('▶ ' + label)
     try:
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, 'download_models.py',
-            cwd=str(Path(__file__).parent),
+            *args, cwd=cwd,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+    except FileNotFoundError:
+        raise RuntimeError('Не найдена команда: ' + args[0])
+    async def reader():
         while True:
             raw = await proc.stdout.readline()
             if not raw:
                 break
-            setup_line(raw.decode('utf-8', errors='replace'))
-        code = await proc.wait()
-        if code == 0:
-            SETUP['done'] = True
+            line = raw.decode('utf-8', errors='replace')
+            setup_log(line[:300])
+            setup_parse(line)
+    try:
+        await asyncio.wait_for(asyncio.gather(reader(), proc.wait()), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        raise RuntimeError('Шаг «' + label + '» превысил время ожидания')
+    if proc.returncode != 0:
+        raise RuntimeError('Шаг «' + label + '» завершился с кодом ' + str(proc.returncode) + ' (см. лог)')
+    SETUP['steps'][step_id] = 'ok'
+
+def have_git():
+    from shutil import which
+    return which('git') is not None
+
+def models_missing():
+    return [n for f, n in MODELS if not (ROOT/'runtime/ComfyUI/models'/f/n).is_file()]
+
+def comfy_log_tail():
+    try:
+        return '\n'.join((ROOT/'outputs/comfyui-server.err.log').read_text(encoding='utf-8', errors='replace').splitlines()[-12:])
+    except Exception:
+        return ''
+
+async def setup_all_task():
+    SETUP.update({'running': True, 'done': False, 'error': None, 'step': None, 'steps': {}, 'lines': []})
+    try:
+        # 1. git
+        if not (ROOT/'runtime/ComfyUI/main.py').is_file():
+            if not have_git():
+                raise RuntimeError('Git не найден. Установите Git for Windows (https://git-scm.com) и нажмите «Повторить».')
+            if not (ROOT/'runtime/ComfyUI').exists():
+                await run_step('clone', 'Клонирование ComfyUI',
+                               ['git', 'clone', 'https://github.com/Comfy-Org/ComfyUI', str(ROOT/'runtime/ComfyUI')],
+                               timeout=1800)
+            await run_step('checkout', 'Фиксация проверенной версии ComfyUI',
+                           ['git', '-C', str(ROOT/'runtime/ComfyUI'), 'checkout', '3c80da7f87ee359b2d06f107cb3c0797079dfbbb'],
+                           timeout=120)
         else:
-            SETUP['error'] = 'Загрузчик завершился с кодом ' + str(code)
+            SETUP['steps']['clone'] = 'ok'
+        # 2. custom node
+        src_node = ROOT/'scripts/comfy_custom_nodes/animator_loop.py'
+        if src_node.is_file():
+            (ROOT/'runtime/ComfyUI/custom_nodes').mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_node, ROOT/'runtime/ComfyUI/custom_nodes/animator_loop.py')
+        SETUP['steps']['node'] = 'ok'
+        setup_log('✓ Кастомный узел зацикливания установлен')
+        # 3. python deps
+        if not (ROOT/'.venv/Lib/site-packages/torch').is_dir():
+            await run_step('torch', 'Установка PyTorch (CUDA, ~3 ГБ)',
+                           [sys.executable, '-m', 'pip', 'install', '--no-deps',
+                            'torch==2.14.0', 'torchvision==0.29.0', 'torchaudio==2.11.0',
+                            '--index-url', 'https://download.pytorch.org/whl/cu130'], timeout=3600)
+        else:
+            SETUP['steps']['torch'] = 'ok'
+        bootstrap = ROOT/'runtime/dependencies-bootstrap.txt'
+        if not (ROOT/'.venv/Lib/site-packages/comfy_kitchen').is_dir():
+            if not bootstrap.is_file():
+                raise RuntimeError('Не найден runtime/dependencies-bootstrap.txt — верните его из репозитория')
+            await run_step('deps', 'Установка зависимостей ComfyUI',
+                           [sys.executable, '-m', 'pip', 'install', '-r', str(bootstrap)], timeout=3600)
+        else:
+            SETUP['steps']['deps'] = 'ok'
+        # 4. models
+        if models_missing():
+            await run_step('models', 'Загрузка моделей (21,5 ГБ)',
+                           [sys.executable, 'download_models.py'], cwd=str(Path(__file__).parent), timeout=86400)
+        else:
+            SETUP['steps']['models'] = 'ok'
+        # 5. start ComfyUI
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f'{COMFY_URL}/system_stats', timeout=aiohttp.ClientTimeout(total=3)):
+                    SETUP['steps']['server'] = 'ok'
+        except Exception:
+            SETUP['steps']['server'] = 'run'
+            SETUP['step'] = 'Запуск ComfyUI'
+            setup_log('▶ Запуск ComfyUI (до минуты)')
+            ps = ("Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass'," +
+                  f"'-File','{ROOT / "start-comfyui.ps1"}' -WorkingDirectory '{ROOT}' -WindowStyle Hidden " +
+                  f"-RedirectStandardOutput '{ROOT / "outputs/comfyui-server.log"}' " +
+                  f"-RedirectStandardError '{ROOT / "outputs/comfyui-server.err.log"}'")
+            proc = await asyncio.create_subprocess_exec(
+                'powershell', '-NoProfile', '-Command', ps,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+            await proc.wait()
+            up = False
+            for _ in range(90):
+                await asyncio.sleep(2)
+                try:
+                    async with aiohttp.ClientSession() as session:
+                        async with session.get(f'{COMFY_URL}/system_stats', timeout=aiohttp.ClientTimeout(total=3)):
+                            up = True
+                            break
+                except Exception:
+                    pass
+            if not up:
+                tail = comfy_log_tail()
+                raise RuntimeError('ComfyUI не поднялся за 3 минуты. Хвост лога:\n' + tail)
+            SETUP['steps']['server'] = 'ok'
+        SETUP['done'] = True
+        setup_log('✓ Настройка завершена')
     except Exception as exc:
         SETUP['error'] = str(exc)
+        setup_log('✗ ' + str(exc))
     finally:
         SETUP['running'] = False
+        SETUP['step'] = None
 
 async def handle_readiness(request):
     models = []
@@ -93,48 +198,32 @@ async def handle_readiness(request):
         path = ROOT/'runtime/ComfyUI/models'/folder/name
         models.append({'folder': folder, 'name': name,
                        'ok': path.is_file() and path.stat().st_size > 0})
-    comfy_dir = (ROOT/'runtime/ComfyUI/main.py').is_file()
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(f'{COMFY_URL}/system_stats', timeout=aiohttp.ClientTimeout(total=3)) as resp:
                 server_up = resp.status == 200
     except Exception:
         server_up = False
-    return web.json_response({'models': models, 'all_models_ok': all(m['ok'] for m in models),
-                              'comfy_dir': comfy_dir, 'server_up': server_up,
-                              'downloading': SETUP['running']})
+    return web.json_response({
+        'venv': True,
+        'git': have_git(),
+        'comfy_dir': (ROOT/'runtime/ComfyUI/main.py').is_file(),
+        'deps': (ROOT/'.venv/Lib/site-packages/torch').is_dir(),
+        'kitchen': (ROOT/'.venv/Lib/site-packages/comfy_kitchen').is_dir(),
+        'custom_node': (ROOT/'runtime/ComfyUI/custom_nodes/animator_loop.py').is_file(),
+        'models': models, 'all_models_ok': all(m['ok'] for m in models),
+        'server_up': server_up, 'downloading': SETUP['running'],
+    })
 
-async def handle_setup_models(request):
+async def handle_setup_run(request):
     if SETUP['running']:
         return web.json_response({'ok': False, 'reason': 'already running'})
-    missing = any(not (ROOT/'runtime/ComfyUI/models'/f/n).is_file() for f, n in MODELS)
-    if not missing:
-        return web.json_response({'ok': True, 'reason': 'nothing to do'})
-    asyncio.create_task(setup_download_task())
+    asyncio.create_task(setup_all_task())
     return web.json_response({'ok': True})
 
-async def handle_setup_models_status(request):
+async def handle_setup_status(request):
     return web.json_response(SETUP)
 
-async def handle_setup_comfy(request):
-    if not (ROOT/'runtime/ComfyUI/main.py').is_file():
-        raise web.HTTPBadRequest(text='ComfyUI не найден в runtime/')
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(f'{COMFY_URL}/system_stats', timeout=aiohttp.ClientTimeout(total=3)):
-                return web.json_response({'ok': True, 'reason': 'already running'})
-    except Exception:
-        pass
-    ps = ("Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass'," +
-          f"'-File','{ROOT / "start-comfyui.ps1"}' -WorkingDirectory '{ROOT}' -WindowStyle Hidden " +
-          f"-RedirectStandardOutput '{ROOT / "outputs/comfyui-server.log"}' " +
-          f"-RedirectStandardError '{ROOT / "outputs/comfyui-server.err.log"}'")
-    proc = await asyncio.create_subprocess_exec(
-        'powershell', '-NoProfile', '-Command', ps,
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-    await proc.wait()
-    return web.json_response({'ok': True})
 CONTENT_TYPES = {'.png': 'image/png', '.mp4': 'video/mp4', '.webp': 'image/webp',
                  '.json': 'application/json', '.txt': 'text/plain; charset=utf-8'}
 
@@ -1868,51 +1957,55 @@ let setupTimer = null;
 async function checkSetup() {
   let r;
   try { r = await api('/api/readiness'); } catch (e) { return; }
-  if (!r.all_models_ok || !r.comfy_dir || !r.server_up) {
+  const allOk = r.all_models_ok && r.comfy_dir && r.server_up && r.deps && r.kitchen && r.custom_node;
+  if (!allOk) {
     $('setupModal').classList.remove('hidden');
-    renderSetup(r);
-    if (!setupTimer) setupTimer = setInterval(setupTick, 1000);
+    if (!setupTimer) { renderSetup(r, null); setupTimer = setInterval(setupTick, 1000); }
   }
 }
 async function setupTick() {
   if ($('setupModal').classList.contains('hidden')) { clearInterval(setupTimer); setupTimer = null; return; }
-  const st = await api('/api/setup/models/status').catch(() => null);
-  if (!st) return;
+  const st = await api('/api/setup/status').catch(() => null);
   const r = await api('/api/readiness').catch(() => null);
-  if (r) renderSetup(r, st);
-  if (r && r.all_models_ok && r.comfy_dir && r.server_up && !st.running) {
+  if (r && st) renderSetup(r, st);
+  const allOk = r && r.all_models_ok && r.comfy_dir && r.server_up && r.deps && r.kitchen && r.custom_node;
+  if (allOk && st && !st.running && !st.error) {
     $('setupModal').classList.add('hidden');
     clearInterval(setupTimer); setupTimer = null;
     loadRuns();
   }
 }
 function renderSetup(r, st) {
-  const rows = r.models.map(m => {
-    const dl = st && st.files[m.name];
-    let badge = m.ok ? '<span class="chip">✓ скачан</span>'
-      : dl ? `<span class="chip one">⬇ ${dl.pct}%</span>`
-      : '<span class="chip one">отсутствует</span>';
-    return `<tr><td style="padding:5px 0">${esc(m.name)}</td><td style="text-align:right">${badge}</td></tr>`;
-  }).join('');
+  const chipOk = '<span class="chip">✓</span>';
+  const chipNo = '<span class="chip one">✗</span>';
+  const chipRun = '<span class="chip one"><span class="spin"></span></span>';
+  const stStep = id => st && st.steps[id];
+  const rowState = (id, ok) => stStep(id) === 'run' ? chipRun : (stStep(id) === 'ok' || ok) ? chipOk : chipNo;
+  const missingModels = r.models.filter(m => !m.ok);
+  const modelsCell = !missingModels.length ? chipOk
+    : (st && st.steps.models === 'run') ? chipRun
+    : `<span class="chip one">${missingModels.length} из 5 отсутствуют</span>`;
+  const rows = [
+    ['Python-окружение (.venv)', chipOk],
+    ['Git', r.git ? chipOk : '<span class="chip one">не найден — установите с git-scm.com</span>'],
+    ['ComfyUI (runtime/)', rowState('clone', r.comfy_dir)],
+    ['Зависимости Python (PyTorch и др.)', rowState('deps', r.deps && r.kitchen)],
+    ['Узел зацикливания', r.custom_node ? chipOk : chipNo],
+    ['Модели (21,5 ГБ)', modelsCell],
+    ['Сервер ComfyUI', rowState('server', r.server_up)],
+  ].map(x => `<tr><td style="padding:5px 0">${x[0]}</td><td style="text-align:right">${x[1]}</td></tr>`).join('');
   let body = `<table style="width:100%;border-collapse:collapse;font-size:13.5px">${rows}</table>`;
-  if (!r.all_models_ok || !r.comfy_dir) {
-    body += `<div class="mrow"><span class="note">21,5 ГБ с официального Hugging Face, с докачкой и проверкой SHA-256. Закрыть нельзя — это нужно для генерации.</span>
-      <button class="btn-primary" id="setupDl" ${st && st.running ? 'disabled' : ''}>${st && st.running ? 'Загрузка…' : 'Скачать модели'}</button></div>`;
-    if (st && st.running) body += `<pre id="setupLog" style="max-height:160px;overflow:auto;background:#0d1117;border:1px solid var(--border);border-radius:8px;padding:10px;font-size:12px;white-space:pre-wrap">${esc((st.lines || []).slice(-12).join('\\n'))}</pre>`;
-    if (st && st.error) body += `<div class="qstat"><span class="err">${esc(st.error)}</span></div>`;
-    $('setupTitle').textContent = 'Первоначальная настройка: модели';
-  } else if (!r.server_up) {
-    body += `<div class="mrow"><span class="note">ComfyUI не запущен. Запустим его сейчас — займёт около минуты.</span>
-      <button class="btn-primary" id="setupComfy">Запустить ComfyUI</button></div>`;
-    $('setupTitle').textContent = 'Первоначальная настройка: ComfyUI';
+  const allOk = r.all_models_ok && r.comfy_dir && r.server_up && r.deps && r.kitchen && r.custom_node;
+  if (!allOk) {
+    body += `<div class="mrow"><span class="note">${st && st.step ? esc(st.step) : 'Недостающее установится автоматически; можно свернуть окно — установка продолжится.'}</span>
+      <button class="btn-primary" id="setupRun" ${st && st.running ? 'disabled' : ''}>${st && st.running ? 'Установка…' : (st && st.error ? 'Повторить' : 'Установить всё недостающее')}</button></div>`;
   }
+  if (st && st.running) body += `<pre style="max-height:150px;overflow:auto;background:#0d1117;border:1px solid var(--border);border-radius:8px;padding:10px;font-size:12px;white-space:pre-wrap">${esc((st.lines || []).slice(-10).join('\\n'))}</pre>`;
+  if (st && st.error) body += `<div class="qstat"><span class="err" style="white-space:pre-wrap">${esc(st.error)}</span></div>`;
   $('setupBody').innerHTML = body;
-  const dlBtn = document.getElementById('setupDl');
-  if (dlBtn) dlBtn.onclick = async () => { dlBtn.disabled = true; dlBtn.textContent = 'Загрузка…';
-    try { await api('/api/setup/models', {method:'POST'}); } catch (e) { alert(e.message); dlBtn.disabled = false; } };
-  const comfyBtn = document.getElementById('setupComfy');
-  if (comfyBtn) comfyBtn.onclick = async () => { comfyBtn.disabled = true; comfyBtn.textContent = 'Запускаем…';
-    try { await api('/api/setup/comfy', {method:'POST'}); } catch (e) { alert(e.message); comfyBtn.disabled = false; } };
+  const btn = document.getElementById('setupRun');
+  if (btn) btn.onclick = async () => { btn.disabled = true; btn.textContent = 'Установка…';
+    try { await api('/api/setup/run', {method:'POST'}); } catch (e) { alert(e.message); btn.disabled = false; } };
 }
 checkSetup();
 loadTree(false).then(loadRuns());
@@ -1924,9 +2017,8 @@ def main():
     app = web.Application()
     app.router.add_get('/', handle_index)
     app.router.add_get('/api/readiness', handle_readiness)
-    app.router.add_post('/api/setup/models', handle_setup_models)
-    app.router.add_get('/api/setup/models/status', handle_setup_models_status)
-    app.router.add_post('/api/setup/comfy', handle_setup_comfy)
+    app.router.add_post('/api/setup/run', handle_setup_run)
+    app.router.add_get('/api/setup/status', handle_setup_status)
     app.router.add_get('/api/tree', handle_tree)
     app.router.add_post('/api/projects', handle_project_create)
     app.router.add_post('/api/project-delete', handle_project_delete)
