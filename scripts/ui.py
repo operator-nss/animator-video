@@ -78,7 +78,7 @@ async def cors_middleware(request, handler):
 async def auth_middleware(request, handler):
     if not server_pin():
         return await handler(request)
-    open_paths = ('/', '/api/auth', '/api/server-info', '/api/pin/rotate')
+    open_paths = ('/', '/api/auth', '/api/server-info', '/api/pin/rotate', '/api/scan')
     if request.path in open_paths or request.path.startswith('/favicon'):
         return await handler(request)
     expected = pin_token()
@@ -671,6 +671,60 @@ async def handle_pin_rotate(request):
     if not is_local(request):
         raise web.HTTPBadRequest(text='PIN можно обновить только с этого компьютера')
     return web.json_response({'pin': rotate_pin()})
+
+def local_subnets():
+    """Private /24 subnets of this machine (skip loopback, VPN 198.18/15)."""
+    nets = set()
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        ips = {i[4][0] for i in infos}
+    except Exception:
+        ips = set()
+    ips.discard('127.0.0.1')
+    for ip in ips:
+        if ip.startswith('198.18.') or ip.startswith('169.254.'):
+            continue
+        first = int(ip.split('.')[0])
+        if first == 10 or (first == 192 and ip.startswith('192.168.')) or \
+           (first == 172 and 16 <= int(ip.split('.')[1]) <= 31):
+            nets.add(ip.rsplit('.', 1)[0])
+    return nets
+
+async def handle_scan(request):
+    own = set()
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        own = {i[4][0] for i in infos} | {'127.0.0.1'}
+    except Exception:
+        own = {'127.0.0.1'}
+    found = []
+
+    async def probe(ip):
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f'http://{ip}:8788/api/server-info',
+                                       timeout=aiohttp.ClientTimeout(total=1.2)) as resp:
+                    data = await resp.json()
+            if data.get('name'):
+                found.append({'ip': ip, 'name': data.get('name'), 'gpu': data.get('gpu'),
+                              'vram_gb': data.get('vram_total_gb'), 'pin': data.get('pin'),
+                              'self': ip in own})
+        except Exception:
+            pass
+
+    hosts = []
+    for net in local_subnets():
+        for n in range(1, 255):
+            hosts.append(f'{net}.{n}')
+    sem = asyncio.Semaphore(48)
+
+    async def guarded(ip):
+        async with sem:
+            await probe(ip)
+
+    await asyncio.wait_for(asyncio.gather(*(guarded(h) for h in hosts)), timeout=12)
+    found.sort(key=lambda x: (not x['self'], x['ip']))
+    return web.json_response({'servers': found})
 
 async def handle_index(request):
     return web.Response(text=PAGE, content_type='text/html', charset='utf-8',
@@ -1303,6 +1357,12 @@ img.wide { width:420px; border-radius:6px;
 .mc-t { font-size:17px; font-weight:650; }
 .mc-d { font-size:13px; color:var(--muted); }
 .moderow { display:flex; gap:8px; margin-top:6px; }
+.scanrow { display:flex; align-items:center; gap:10px; width:100%; text-align:left; padding:9px 10px;
+  background:var(--panel); border:1px solid var(--border); border-radius:10px; margin-top:6px;
+  color:var(--text); font:inherit; cursor:pointer; }
+.scanrow:hover { border-color:var(--accent); }
+.scanrow .sn { font-weight:600; font-size:14px; }
+.scanrow .si { color:var(--muted); font-size:12.5px; }
 .mbox table { table-layout:fixed; }
 .mbox td { overflow-wrap:anywhere; }
 .mbox video { width:100%; border-radius:10px; background:#000; }
@@ -1509,6 +1569,8 @@ img.wide { width:420px; border-radius:6px;
           <input id="modeHost" placeholder="192.168.1.122" style="flex:1">
           <button class="btn-primary" id="modeConnect">Подключить</button>
         </div>
+        <button class="btn-ghost" id="modeScan" style="margin-top:8px">🔍 Найти компьютеры в сети</button>
+        <div id="scanResults" style="margin-top:8px"></div>
         <div class="qstat"><span class="err" id="modeErr"></span></div>
       </div>
     </div>
@@ -2481,6 +2543,27 @@ function initModeChooser() {
       $('modeModal').classList.add('hidden');
       location.reload();
     };
+    $('modeScan').onclick = async () => {
+      $('modeScan').disabled = true;
+      $('modeScan').textContent = '🔍 Ищем…';
+      $('scanResults').innerHTML = '';
+      try {
+        const r = await fetch(BASE + '/api/scan', {method:'POST'}).then(x => x.ok ? x.json() : null);
+        if (!r) throw new Error('HTTP ошибка');
+        $('scanResults').innerHTML = (r.servers || []).map(sv =>
+          `<button class="scanrow" data-svip="${esc(sv.ip)}">
+            <span class="sn">${sv.self ? 'Этот сервер · ' : ''}${esc(sv.name)}</span>
+            <span class="si">${esc(sv.ip)}${sv.gpu ? ' · ' + esc(String(sv.gpu).split(' : ')[0].replace('NVIDIA GeForce ', '')) : ''}${sv.pin ? ' · 🔒' : ''}</span>
+          </button>`).join('') ||
+          '<div class="note" style="margin-top:6px">Ничего не найдено. Проверьте, что на ПК запущен сервер и открыт порт (open-lan.ps1), или введите IP вручную.</div>';
+        $('scanResults').querySelectorAll('[data-svip]').forEach(b => b.onclick = () => {
+          $('modeHost').value = b.dataset.svip;
+          $('modeConnect').click();
+        });
+      } catch (e) { $('modeErr').textContent = 'Сканирование не удалось: ' + e.message; }
+      $('modeScan').disabled = false;
+      $('modeScan').textContent = '🔍 Найти компьютеры в сети';
+    };
     $('modeConnect').onclick = async () => {
       const host = $('modeHost').value.trim().replace(/^https?:\/\//, '').replace(/:\d+$/, '');
       if (!host) { $('modeErr').textContent = 'Введите адрес'; return; }
@@ -2522,6 +2605,7 @@ def main():
     app.router.add_post('/api/auth', handle_auth)
     app.router.add_get('/api/server-info', handle_server_info)
     app.router.add_post('/api/pin/rotate', handle_pin_rotate)
+    app.router.add_post('/api/scan', handle_scan)
     app.router.add_get('/api/run-zip', handle_run_zip)
     app.router.add_get('/api/readiness', handle_readiness)
     app.router.add_post('/api/setup/run', handle_setup_run)
