@@ -70,8 +70,9 @@ async def auth_middleware(request, handler):
     open_paths = ('/', '/api/auth', '/api/server-info', '/api/pin/rotate')
     if request.path in open_paths or request.path.startswith('/favicon'):
         return await handler(request)
-    token = request.headers.get('X-Auth', '')
-    if token != pin_token():
+    expected = pin_token()
+    provided = (request.headers.get('X-Auth', ''), request.cookies.get('animator_auth', ''))
+    if expected not in provided:
         return web.json_response({'error': 'unauthorized'}, status=401)
     return await handler(request)
 OUTPUTS = ROOT/'outputs'
@@ -603,7 +604,9 @@ async def handle_auth(request):
     body = await request.json()
     if str(body.get('pin') or '') != server_pin():
         raise web.HTTPBadRequest(text='Неверный PIN')
-    return web.json_response({'token': pin_token()})
+    resp = web.json_response({'token': pin_token()})
+    resp.set_cookie('animator_auth', pin_token(), path='/', httponly=True, samesite='Lax')
+    return resp
 
 def is_local(request):
     host = request.remote or ''
@@ -1535,7 +1538,7 @@ async function api(path, opts) {
   opts = opts || {};
   opts.headers = Object.assign({}, opts.headers, authToken ? {'X-Auth': authToken} : {});
   const r = await fetch(path, opts);
-  if (r.status === 401) { await askPin(); throw new Error('Нужен PIN'); }
+  if (r.status === 401) { authToken = ''; localStorage.removeItem('authToken'); await askPin(); throw new Error('Нужен PIN'); }
   if (!r.ok) throw new Error((await r.text()) || r.statusText);
   return r.json();
 }
@@ -1543,6 +1546,7 @@ function askPin() {
   return new Promise(resolve => {
     if (!$('pinModal').classList.contains('hidden')) return resolve();
     $('pinInput').value = '';
+    $('pinErr').textContent = '';
     $('pinModal').classList.remove('hidden');
     setTimeout(() => $('pinInput').focus(), 50);
     $('pinOk').onclick = async () => {
@@ -2171,7 +2175,7 @@ function playVideo(name, mp4, presetId) {
 document.querySelectorAll('[data-close]').forEach(b =>
   b.onclick = () => b.closest('.modal').classList.add('hidden'));
 document.querySelectorAll('.modal').forEach(m =>
-  m.addEventListener('click', e => { if (e.target === m && m.id !== 'setupModal') m.classList.add('hidden'); }));
+  m.addEventListener('click', e => { if (e.target === m && m.id !== 'setupModal' && m.id !== 'pinModal') m.classList.add('hidden'); }));
 $('btnHelp').onclick = () => $('helpModal').classList.remove('hidden');
 $('btnSettings').onclick = async () => {
   $('settingsModal').classList.remove('hidden');
