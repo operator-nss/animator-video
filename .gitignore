@@ -9,3 +9,4 @@ __pycache__/
 !.env.example
 .ui-runs.json
 .ui-projects.json
+.ui-config.json

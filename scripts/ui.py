@@ -9,7 +9,11 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
+import tempfile
+import zipfile
+import hashlib
 import sys
 import time
 import uuid
@@ -27,6 +31,34 @@ from generate import ROOT, workflow as build_workflow, PRESETS, CHROMA, CHROMA_T
 
 COMFY_URL = 'http://127.0.0.1:8188'
 PORT = 8788
+CONFIG_FILE = ROOT/'.ui-config.json'
+
+def load_config():
+    try:
+        return json.loads(CONFIG_FILE.read_text(encoding='utf-8'))
+    except Exception:
+        return {}
+
+def server_pin():
+    return str(load_config().get('pin') or '')
+
+def pin_token():
+    pin = server_pin()
+    if not pin:
+        return ''
+    return hashlib.sha256(('animator:' + pin).encode()).hexdigest()
+
+@web.middleware
+async def auth_middleware(request, handler):
+    if not server_pin():
+        return await handler(request)
+    open_paths = ('/', '/api/auth', '/api/server-info')
+    if request.path in open_paths or request.path.startswith('/favicon'):
+        return await handler(request)
+    token = request.headers.get('X-Auth', '')
+    if token != pin_token():
+        return web.json_response({'error': 'unauthorized'}, status=401)
+    return await handler(request)
 OUTPUTS = ROOT/'outputs'
 REGISTRY_FILE = ROOT/'.ui-runs.json'
 ONE_SHOT = ('attack', 'hit', 'death', 'jump', 'cast', 'dash', 'spawn')  # plays once, no loop
@@ -552,6 +584,57 @@ async def track_job(job_id, prompt_id, run_name, client_id):
             await ws.close()
         await session.close()
 
+async def handle_auth(request):
+    body = await request.json()
+    if str(body.get('pin') or '') != server_pin():
+        raise web.HTTPBadRequest(text='Неверный PIN')
+    return web.json_response({'token': pin_token()})
+
+def is_local(request):
+    host = request.remote or ''
+    return host in ('127.0.0.1', '::1', 'localhost')
+
+async def handle_server_info(request):
+    info = {'name': socket.gethostname(), 'pin': bool(server_pin()),
+            'remote_client': not is_local(request),
+            'comfy': False, 'gpu': None, 'vram_total_gb': None, 'vram_free_gb': None,
+            'models_ok': all((ROOT/'runtime/ComfyUI/models'/f/n).is_file() for f, n in MODELS),
+            'queue_running': sum(1 for j in JOBS.values() if j['status'] == 'running')}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f'{COMFY_URL}/system_stats', timeout=aiohttp.ClientTimeout(total=3)) as resp:
+                data = await resp.json()
+        info['comfy'] = True
+        info['comfy_version'] = data.get('system', {}).get('comfyui_version')
+        dev = (data.get('devices') or [{}])[0]
+        info['gpu'] = dev.get('name')
+        info['vram_total_gb'] = round(dev.get('vram_total', 0) / 1024**3, 1)
+        info['vram_free_gb'] = round(dev.get('vram_free', 0) / 1024**3, 1)
+    except Exception:
+        pass
+    return web.json_response(info)
+
+async def handle_run_zip(request):
+    name = request.query.get('run', '')
+    target = run_dir_of(name)
+    if target is None:
+        raise web.HTTPNotFound(text='Прогон не найден')
+    target = Path(target)
+    fd, tmp = tempfile.mkstemp(suffix='.zip', dir=str(ROOT/'outputs'))
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as zf:
+            for path in sorted(target.rglob('*')):
+                if path.is_file():
+                    zf.write(path, path.relative_to(target.parent))
+        resp = web.FileResponse(tmp)
+        resp.headers['Content-Disposition'] = f'attachment; filename="{target.name}.zip"'
+        return resp
+    except Exception:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
 async def handle_index(request):
     return web.Response(text=PAGE, content_type='text/html', charset='utf-8',
                          headers={'Cache-Control': 'no-store, max-age=0'})
@@ -846,7 +929,10 @@ async def handle_file(request):
     target = resolve_under(request.query.get('p', ''))
     if not target.is_file():
         raise web.HTTPNotFound(text='Файл не найден')
-    return web.FileResponse(target, headers={'Content-Type': CONTENT_TYPES.get(target.suffix.lower(), 'application/octet-stream')})
+    headers = {'Content-Type': CONTENT_TYPES.get(target.suffix.lower(), 'application/octet-stream')}
+    if request.query.get('dl'):
+        headers['Content-Disposition'] = f'attachment; filename="{target.name}"'
+    return web.FileResponse(target, headers=headers)
 
 async def on_startup(app):
     await asyncio.sleep(0.5)
@@ -987,6 +1073,11 @@ header { display:flex; align-items:center; justify-content:space-between; margin
 h1 { font-size:20px; margin:0; }
 .sub { color:var(--muted); font-size:13px; margin-top:2px; }
 .hdr-actions { display:flex; gap:8px; align-items:center; }
+.srvbadge { display:inline-flex; align-items:center; gap:7px; background:var(--panel2);
+  border:1px solid var(--border); border-radius:9px; padding:6px 11px; font-size:12.5px;
+  color:var(--text); max-width:340px; white-space:nowrap; overflow:hidden; }
+.srvbadge .dot2 { width:8px; height:8px; border-radius:50%; background:var(--ok); flex:none; }
+.srvbadge .dot2.off { background:var(--danger); }
 .btn-ghost { background:transparent; border:1px solid var(--border); color:var(--text); padding:7px 12px; }
 .btn-ghost:hover { background:var(--panel2); }
 .btn-round { width:34px; height:34px; border-radius:50%; background:transparent;
@@ -1217,6 +1308,7 @@ img.wide { width:420px; border-radius:6px;
     </div>
   </div>
   <div class="hdr-actions">
+    <span class="srvbadge hidden" id="srvBadge" title="Сервер генерации"></span>
     <button class="btn-ghost" id="btnSettings">⚙ Настройки</button>
     <button class="btn-round" id="btnHelp">?</button>
   </div>
@@ -1352,6 +1444,16 @@ img.wide { width:420px; border-radius:6px;
   </div>
 </div>
 
+<div class="modal hidden" id="pinModal" style="z-index:300">
+  <div class="mbox" style="max-width:340px;width:90vw">
+    <h3>Подключение к серверу</h3>
+    <div class="note" style="margin-bottom:8px">Введите PIN-код сервера</div>
+    <input id="pinInput" type="password" style="width:100%" autocomplete="off">
+    <div class="qstat"><span class="err" id="pinErr"></span></div>
+    <div class="mrow"><span></span><button class="btn-primary" id="pinOk">Войти</button></div>
+  </div>
+</div>
+
 <div class="modal hidden" id="setupModal" style="z-index:200">
   <div class="mbox" style="max-width:600px;width:92vw">
     <h3 id="setupTitle">Первоначальная настройка</h3>
@@ -1407,14 +1509,58 @@ let oneshotIds = new Set();
 let currentImage = null, preset = 'walk', tab = 'queue', selected = null, selectedBg = 'green', showAll = false;
 let tree = {projects: []}, curProject = null, curChat = null, viewAllChats = false;
 
+let authToken = localStorage.getItem('authToken') || '';
 async function api(path, opts) {
+  opts = opts || {};
+  opts.headers = Object.assign({}, opts.headers, authToken ? {'X-Auth': authToken} : {});
   const r = await fetch(path, opts);
+  if (r.status === 401) { await askPin(); throw new Error('Нужен PIN'); }
   if (!r.ok) throw new Error((await r.text()) || r.statusText);
   return r.json();
 }
+function askPin() {
+  return new Promise(resolve => {
+    if (!$('pinModal').classList.contains('hidden')) return resolve();
+    $('pinInput').value = '';
+    $('pinModal').classList.remove('hidden');
+    setTimeout(() => $('pinInput').focus(), 50);
+    $('pinOk').onclick = async () => {
+      const pin = $('pinInput').value.trim();
+      if (!pin) return;
+      try {
+        const r = await fetch('/api/auth', {method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({pin})});
+        if (!r.ok) { $('pinErr').textContent = 'Неверный PIN'; return; }
+        authToken = (await r.json()).token;
+        localStorage.setItem('authToken', authToken);
+        $('pinModal').classList.add('hidden');
+        location.reload();
+      } catch (e) { $('pinErr').textContent = e.message; }
+    };
+    $('pinInput').onkeydown = e => { if (e.key === 'Enter') $('pinOk').click(); };
+    resolve();
+  });
+}
 function esc(s) { const d = document.createElement('div'); d.textContent = s ?? ''; return d.innerHTML; }
 function fileUrl(rel) { return '/files?p=' + encodeURIComponent(rel); }
+let REMOTE = false;
+function runNameOf(path) {
+  const BS = String.fromCharCode(92);
+  const parts = String(path).split('/').join(BS).split(BS).filter(Boolean);
+  let run = parts.pop();
+  if (run && run.includes('.')) run = parts.pop();
+  return run;
+}
+function downloadZip(run) {
+  fetch('/api/run-zip?run=' + encodeURIComponent(run), {headers: authToken ? {'X-Auth': authToken} : {}})
+    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.blob(); })
+    .then(b => { const a = document.createElement('a'); a.href = URL.createObjectURL(b);
+      a.download = run + '.zip'; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 8000); })
+    .catch(e => alert('Не удалось скачать ZIP: ' + e.message));
+}
 function openFolder(path) {
+  if (REMOTE) { downloadZip(runNameOf(path)); return; }
   api('/api/open', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ path }) })
     .catch(e => alert('Не удалось открыть папку: ' + e.message));
 }
@@ -2215,8 +2361,20 @@ function renderSetup(r, st) {
   if (btn) btn.onclick = async () => { btn.disabled = true; btn.textContent = 'Установка…';
     try { await api('/api/setup/run', {method:'POST'}); } catch (e) { alert(e.message); btn.disabled = false; } };
 }
-checkSetup();
-loadTree(false).then(loadRuns());
+async function initServerBadge() {
+  try {
+    const r = await fetch('/api/server-info').then(x => x.ok ? x.json() : null);
+    if (!r) return;
+    REMOTE = r.remote_client;
+    const b = $('srvBadge');
+    b.classList.remove('hidden');
+    const gpu = r.gpu ? String(r.gpu).replace(/^cuda:\d+ /, '').replace('NVIDIA GeForce ', '').split(' : ')[0] : '';
+    b.innerHTML = `<span class="dot2${r.comfy ? '' : ' off'}"></span>` +
+      `${esc(r.name)}${gpu ? ' · ' + esc(gpu) + ' · ' + r.vram_total_gb + ' GB' : ''}`;
+    b.title = (r.comfy ? 'ComfyUI готов' : 'ComfyUI не отвечает') + (r.models_ok ? ' · модели на месте' : ' · модели не найдены');
+  } catch (e) {}
+}
+initServerBadge().then(() => { checkSetup(); loadTree(false).then(loadRuns()); });
 loadPresets(); loadInputs(); pollJobs();
 </script>
 </body></html>"""
@@ -2224,6 +2382,9 @@ loadPresets(); loadInputs(); pollJobs();
 def main():
     app = web.Application()
     app.router.add_get('/', handle_index)
+    app.router.add_post('/api/auth', handle_auth)
+    app.router.add_get('/api/server-info', handle_server_info)
+    app.router.add_get('/api/run-zip', handle_run_zip)
     app.router.add_get('/api/readiness', handle_readiness)
     app.router.add_post('/api/setup/run', handle_setup_run)
     app.router.add_get('/api/setup/status', handle_setup_status)
@@ -2248,8 +2409,10 @@ def main():
     app.router.add_post('/api/open', handle_open)
     app.router.add_get('/files', handle_file)
     app.on_startup.append(on_startup)
+    app.middlewares.append(auth_middleware)
     print(f'UI: http://127.0.0.1:{PORT}', flush=True)
-    web.run_app(app, host='127.0.0.1', port=PORT, print=None)
+    print(f'UI: http://127.0.0.1:{PORT} (LAN: http://{socket.gethostbyname(socket.gethostname())}:{PORT})', flush=True)
+    web.run_app(app, host='0.0.0.0', port=PORT, print=None)
 
 if __name__ == '__main__':
     main()
