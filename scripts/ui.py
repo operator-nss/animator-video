@@ -507,14 +507,18 @@ def run_info(d):
                 seed = int(tail)
             break
     wf = d/'workflow-api.json'
+    info = {}
     if wf.is_file():
         try:
             graph = json.loads(wf.read_text(encoding='utf-8'))
             image = graph.get('5', {}).get('inputs', {}).get('image')
             fps = graph.get('14', {}).get('inputs', {}).get('fps')
             info['prompt'] = (graph.get('7', {}).get('inputs', {}).get('text', '') or '')[:4000]
-            if graph.get('9', {}).get('class_type') == 'HunyuanVideo15ImageToVideoLoop':
+            end_ref = graph.get('9', {}).get('inputs', {}).get('end_image')
+            if end_ref == ['21', 0]:
                 info['loop'] = True
+            elif end_ref:
+                info['end'] = graph.get('23', {}).get('inputs', {}).get('image')
             for node in graph.values():
                 if node.get('class_type') == 'EmptyImage':
                     bg = COLOR_BY_INT.get(node.get('inputs', {}).get('color'), 'green')
@@ -522,7 +526,7 @@ def run_info(d):
         except Exception:
             pass
     return {'preset': preset, 'seed': seed, 'image': image, 'bg': bg,
-            **({'fps': int(fps)} if fps else {})}
+            **({'fps': int(fps)} if fps else {}), **info}
 
 def list_runs():
     seen, runs = set(), []
@@ -895,15 +899,23 @@ async def handle_generate(request):
     source = ROOT/'inputs'/name
     if not source.is_file():
         raise web.HTTPBadRequest(text=f'inputs/{name} не найден')
+    end_name = Path(body.get('end_image') or '').name
+    end_source = ROOT/'inputs'/end_name if end_name else None
+    if end_source and not end_source.is_file():
+        raise web.HTTPBadRequest(text=f'inputs/{end_name} не найден')
     comfy_input = ROOT/'runtime/ComfyUI/input'/name
     shutil.copy2(source, comfy_input)
+    end_input_name = None
+    if end_source:
+        end_input_name = end_source.name
+        shutil.copy2(end_source, ROOT/'runtime/ComfyUI/input'/end_input_name)
     run_name = f'{source.stem}-{preset}-{seed}'
     (ROOT/'outputs'/run_name).mkdir(parents=True, exist_ok=True)
     if custom_prompt:
         prompt = custom_prompt.replace('{chroma}', CHROMA_TEXT[bg]) + ' ' + CHROMA_TAIL[bg]
     else:
         prompt = (ROOT/'workflows/prompts'/f'{preset}.txt').read_text(encoding='utf-8').replace('{chroma}', CHROMA_TEXT[bg])
-    graph = build_workflow(comfy_input.name, prompt, seed, f'{source.stem}-{preset}', bg, length, fps, loop)
+    graph = build_workflow(comfy_input.name, prompt, seed, f'{source.stem}-{preset}', bg, length, fps, loop, end_input_name)
     (ROOT/'outputs'/run_name/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')
     client_id = uuid.uuid4().hex
     if not await ensure_comfy():
@@ -920,7 +932,7 @@ async def handle_generate(request):
     JOBS[job_id] = {'id': job_id, 'status': 'running', 'node': None, 'error': None, 'progress': None,
                      'run': run_name, 'mp4': None, 'suggestion': None, 'queue_pos': None,
                      'image': source.name, 'seed': seed, 'preset': preset, 'outdir': str(outdir),
-                     'length': length, 'fps': fps, 'loop': loop, 'project': project, 'chat': chat,
+                     'length': length, 'fps': fps, 'loop': loop, 'end': end_input_name, 'project': project, 'chat': chat,
                      'thumb': f'inputs/{source.name}', 'prompt_id': submitted['prompt_id'],
                      'started': time.time(), 'finished': None, 'cancelling': False}
     asyncio.create_task(track_job(job_id, submitted['prompt_id'], run_name, client_id))
@@ -956,6 +968,48 @@ async def handle_clear(request):
     for key in [k for k, v in JOBS.items() if v['status'] in ('done', 'error', 'cancelled')]:
         del JOBS[key]
     return web.json_response({'ok': True})
+
+def delete_runs(names):
+    """Delete run directories plus their registry/job entries; runs still generating are skipped."""
+    deleted, skipped = [], []
+    busy = {j['run'] for j in JOBS.values() if j['status'] == 'running'}
+    entries = load_registry()
+    for name in dict.fromkeys(names):
+        target = run_dir_of(name) if safe_name(name) else None
+        if name in busy or target is None:
+            skipped.append(name)
+            continue
+        try:
+            shutil.rmtree(target)
+        except OSError:
+            skipped.append(name)
+            continue
+        deleted.append(name)
+        entries = [e for e in entries if e['name'] != name]
+        for key in [k for k, v in JOBS.items() if v.get('run') == name and v['status'] != 'running']:
+            del JOBS[key]
+    save_registry(entries)
+    return deleted, skipped
+
+async def handle_run_delete(request):
+    body = await request.json()
+    name = str(body.get('run') or '')
+    busy = {j['run'] for j in JOBS.values() if j['status'] == 'running'}
+    if name in busy:
+        raise web.HTTPBadRequest(text='Прогон сейчас генерируется — отмените его или дождитесь окончания')
+    if not delete_runs([name])[0]:
+        raise web.HTTPNotFound(text='Прогон не найден')
+    return web.json_response({'ok': True, 'deleted': [name]})
+
+async def handle_chat_clear(request):
+    body = await request.json()
+    project, chat = body.get('project'), body.get('chat')
+    if not project or not chat:
+        raise web.HTTPBadRequest(text='Нужны project и chat')
+    names = [e['name'] for e in load_registry()
+             if e.get('project') == project and e.get('chat') == chat]
+    deleted, skipped = delete_runs(names)
+    return web.json_response({'ok': True, 'deleted': deleted, 'skipped': skipped})
 
 async def handle_comfy_status(request):
     try:
@@ -1173,6 +1227,9 @@ body { font-family: Inter, 'SF Pro Display', 'SF Pro Text', 'Segoe UI', system-u
 .chathead .dot { width:9px; height:9px; border-radius:50%; background:var(--ok); }
 .chathead .hbtn { background:none; border:none; font-size:12px; cursor:pointer; opacity:.75; padding:2px 4px; }
 .chathead .hbtn:hover { opacity:1; }
+.chathead .chdel { margin-left:auto; background:none; border:none; color:var(--muted); font-size:13px;
+  padding:3px 7px; border-radius:6px; cursor:pointer; }
+.chathead .chdel:hover { color:#ff8b8f; background:rgba(229,72,77,.14); }
 .chatrow { display:flex; gap:12px; flex-wrap:wrap; padding-bottom:8px; }
 .chatrow .rcard { width:225px; flex:none; }
 .chatempty { color:var(--muted); font-size:13px; padding:14px; border:1px dashed var(--border); border-radius:10px; }
@@ -1220,6 +1277,11 @@ h1 { font-size:20px; margin:0; }
   min-height:280px; display:flex; align-items:center; justify-content:center; cursor:pointer;
   transition:border-color .15s; overflow:hidden; }
 .checker.hover { border-color:var(--accent); }
+.checker.end { min-height:110px; }
+.checker.end img { max-height:96px; }
+.checker.end .hint { padding:10px; font-size:12px; }
+.endtitle { font-size:13px; color:var(--text); }
+.endtitle .note { color:var(--muted); font-weight:400; }
 .checker img { max-width:100%; max-height:320px; object-fit:contain; }
 .checker .hint { color:var(--muted); text-align:center; padding:20px; line-height:1.5; }
 .checker .close { position:absolute; top:8px; right:8px; width:26px; height:26px; border-radius:50%;
@@ -1362,6 +1424,7 @@ select option { background-color:#1a2230; color:#f0f4f8; }
 .rmenu-items button { display:block; width:100%; text-align:left; background:none; color:var(--text);
   padding:8px 12px; }
 .rmenu-items button:hover { background:var(--panel); }
+.rmenu-items button.delitem { color:var(--danger); }
 .rmeta { color:var(--muted); font-size:12.5px; margin:6px 0 10px; line-height:1.45; }
 .rbtns { display:flex; gap:8px; }
 .rbtns .btn-primary { flex:1; padding:8px; font-size:13px; box-shadow:none; }
@@ -1477,6 +1540,13 @@ img.wide { width:420px; border-radius:6px;
     <input type="file" id="file" accept="image/png" class="hidden">
     <button class="btn-outlined" id="btnReplace">🖼 Заменить изображение</button>
     <select id="existing"><option value="">…или выбрать из готовых в inputs</option></select>
+    <div class="endtitle">последний кадр <span class="note">(опционально — анимация «от → до»: шипы, двери, сундуки)</span></div>
+    <div class="checker end" id="endDrop">
+      <div class="hint" id="endHint">Перетащите PNG конечного состояния<br>или кликните для выбора</div>
+      <img id="endImg" class="hidden" alt="последний кадр">
+      <button class="close hidden" id="endClear" title="Убрать">×</button>
+    </div>
+    <input type="file" id="endFile" accept="image/png" class="hidden">
   </div>
 
   <div class="panel settings">
@@ -1537,7 +1607,8 @@ img.wide { width:420px; border-radius:6px;
 </section>
 
 <div class="res-head">
-  <h2>Последние результаты</h2>
+  <h2 id="resTitle">Последние результаты</h2>
+  <button class="linkish hidden" id="chatBack">← все чаты проекта</button>
   <button class="linkish" id="showAll">Показать все →</button>
 </div>
 <div class="grid" id="resGrid"></div>
@@ -1652,6 +1723,8 @@ img.wide { width:420px; border-radius:6px;
       <li>Выберите пресет анимации, при желании — seed, и нажмите «Добавить в очередь».</li>
       <li>Генерация занимает 1–2 минуты; прогресс виден в очереди.</li>
       <li>В результатах: ▶ — посмотреть видео, ↻ — повторить с теми же настройками.</li>
+      <li>Клик по чату (слева или по заголовку в результатах) показывает генерации только этого чата; «← все чаты проекта» возвращает полный список.</li>
+      <li>🗑 в меню карточки (⋯) удаляет один прогон, 🗑 у заголовка чата — все прогоны чата сразу. Файлы удаляются с диска.</li>
       <li>«Игровой цикл…» в меню карточки — подобрать зацикленный диапазон и экспортировать прозрачные кадры и атлас.</li>
     </ul>
   </div>
@@ -1679,8 +1752,8 @@ const PRESET_DESC = {idle:'дыхание, лёгкое покачивание',
                      cast:'произнесение заклинания', dash:'быстрый выпад вперёд', crouch:'сесть и сидеть, цикл',
                      spawn:'выход снизу в кадр, однократно', victory:'победный танец, цикл', swim:'гребки на месте, цикл'};
 let oneshotIds = new Set();
-let currentImage = null, preset = 'walk', tab = 'queue', selected = null, selectedBg = 'green', showAll = false;
-let tree = {projects: []}, curProject = null, curChat = null, viewAllChats = false;
+let currentImage = null, endImage = null, preset = 'walk', tab = 'queue', selected = null, selectedBg = 'green', showAll = false;
+let tree = {projects: []}, curProject = null, curChat = null, viewAllChats = false, chatFocus = false;
 
 let authToken = localStorage.getItem('authToken') || '';
 let BASE = localStorage.getItem('srvBase') || '';
@@ -1958,31 +2031,31 @@ $('projList').addEventListener('click', async e => {
   const row = e.target.closest('.pitem2');
   if (!row || e.target.closest('.pdots')) return;
   const proj = tree.projects.find(x => x.id === row.dataset.p);
-  curProject = row.dataset.p; viewAllChats = false;
+  curProject = row.dataset.p; viewAllChats = false; chatFocus = false;
   const chats = proj ? proj.chats : [];
   if (!chats.some(c => c.id === curChat)) curChat = chats.length ? chats[0].id : null;
   localStorage.setItem('proj', curProject);
   localStorage.setItem('chat', curChat || '');
-  await loadTree(); loadRuns();
+  await loadTree(); renderRuns(); loadRuns();
 });
 $('projList').addEventListener('keydown', e => rowActivate(e));
 $('chatList').addEventListener('click', e => {
   const row = e.target.closest('.citem2');
   if (!row || e.target.closest('.pdots')) return;
-  curProject = row.dataset.p; curChat = row.dataset.c; viewAllChats = false;
+  curProject = row.dataset.p; curChat = row.dataset.c; viewAllChats = false; chatFocus = true;
   localStorage.setItem('proj', curProject); localStorage.setItem('chat', curChat);
-  renderNav(); loadRuns();
+  renderNav(); renderRuns(); loadRuns();
   const sec = document.querySelector('.chatsec[data-chat="' + curChat + '"]');
   if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
 });
 $('chatList').addEventListener('keydown', e => rowActivate(e));
 $('archRow').onclick = () => alert('Архив пока пуст');
-$('allProjects').onclick = () => { viewAllChats = !viewAllChats; renderNav(); loadRuns(); };
+$('allProjects').onclick = () => { viewAllChats = !viewAllChats; chatFocus = false; renderNav(); renderRuns(); loadRuns(); };
 $('projAdd').onclick = async () => {
   const name = await askName('Новый проект', '');
   if (!name) return;
   const proj = await api('/api/projects', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name})});
-  curProject = proj.id; curChat = null; viewAllChats = false;
+  curProject = proj.id; curChat = null; viewAllChats = false; chatFocus = false;
   await loadTree(); loadRuns();
 };
 $('chatAdd3').onclick = async () => {
@@ -1992,7 +2065,7 @@ $('chatAdd3').onclick = async () => {
   if (!name) return;
   const chat = await api('/api/chats', {method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({project: curProject, name})});
-  curChat = chat.id;
+  curChat = chat.id; chatFocus = true;
   await loadTree(); loadRuns();
 };
 document.addEventListener('click', e => {
@@ -2001,10 +2074,11 @@ document.addEventListener('click', e => {
 
 let lastRuns = [];
 async function loadRuns() {
-  try { lastRuns = await api('/api/runs'); renderRuns(); } catch (e) {}
+  try { lastRuns = await api('/api/runs'); renderRuns(); renderChats(); } catch (e) {}
 }
 $('showAll').onclick = () => { showAll = !showAll; renderRuns();
   $('showAll').textContent = showAll ? 'Показать последние ↓' : 'Показать все →'; };
+$('chatBack').onclick = () => { chatFocus = false; renderRuns(); };
 
 function fmtDur(frames, fps) {
   const s = frames / (fps || 24);
@@ -2012,7 +2086,7 @@ function fmtDur(frames, fps) {
 }
 function runCard(r) { return `
     <div class="rcard">
-      <div class="rthumb">${r.preset ? presetChip(r.preset, 'onthumb') : ''}${r.loop ? '<span class="chip onthumb" style="left:auto;right:8px">🔁</span>' : ''}<img src="${fileUrl(r.reference)}" loading="lazy" alt=""><span class="badge">${fmtDur(r.frames, r.fps)}</span></div>
+      <div class="rthumb">${r.preset ? presetChip(r.preset, 'onthumb') : ''}${(r.loop || r.end) ? `<span class="chip onthumb" style="left:auto;right:8px">${r.loop ? '🔁' : '🎯'}</span>` : ''}<img src="${fileUrl(r.reference)}" loading="lazy" alt=""><span class="badge">${fmtDur(r.frames, r.fps)}</span></div>
       <div class="rbody">
         <div class="rtitle-row">
           <div class="rtitle" title="${esc(r.name)}">${esc(r.name)}</div>
@@ -2021,10 +2095,11 @@ function runCard(r) { return `
             <div class="rmenu-items">
               <button data-loop="${esc(r.name)}|${esc(r.preset || '')}">🗡 Игровой цикл…</button>
               <button data-folder="${esc(r.mp4 || '')}">📂 Открыть папку</button>
+              <button data-del="${esc(r.name)}" class="delitem">🗑 Удалить</button>
             </div>
           </div>
         </div>
-        <div class="rmeta">${fmtDate(r.modified)}<br>480×480 · ${r.frames} кадров · ${+((r.fps ?? 24)).toFixed(2)} fps${r.loop ? ' · зациклено' : ''}</div>
+        <div class="rmeta">${fmtDate(r.modified)}<br>480×480 · ${r.frames} кадров · ${+((r.fps ?? 24)).toFixed(2)} fps${r.loop ? ' · зациклено' : ''}${r.end ? ' · от→до (' + esc(r.end) + ')' : ''}</div>
         <div class="rbtns">
           ${r.mp4 ? `<button class="btn-primary" data-play="${esc(r.mp4)}|${esc(r.name)}|${esc(r.preset || '')}">▶ Воспроизвести</button>` : ''}
           <button class="btn-re" data-rerun="${esc(r.name)}" ${r.image ? '' : 'disabled title="исходный PNG не найден"'}>↻</button>
@@ -2035,18 +2110,25 @@ function runCard(r) { return `
 
 function renderRuns() {
   const projs = viewAllChats ? tree.projects : tree.projects.filter(p => p.id === curProject);
+  const curProj = tree.projects.find(p => p.id === curProject);
+  const focusChat = !viewAllChats && chatFocus && curProj && curProj.chats.find(c => c.id === curChat);
+  $('resTitle').textContent = viewAllChats ? 'Последние результаты · все проекты'
+    : focusChat ? 'Последние результаты · ' + focusChat.name : 'Последние результаты';
+  $('chatBack').classList.toggle('hidden', !focusChat);
   let html = '';
   for (const proj of projs) {
     if (viewAllChats) html += `<div class="projlabel">${esc(proj.name)}</div>`;
-    for (const c of proj.chats) {
+    const chats = focusChat ? proj.chats.filter(c => c.id === focusChat.id) : proj.chats;
+    for (const c of chats) {
       const runs = lastRuns.filter(r => r.project === proj.id && r.chat === c.id);
       html += `<div class="chatsec" data-chat="${esc(c.id)}" data-proj="${esc(proj.id)}">
-        <div class="chathead" title="Сделать активным чатом для генерации">
+        <div class="chathead" title="Открыть чат: генерация и результаты — только он">
           ${(!viewAllChats && c.id === curChat) ? '<span class="dot" title="Активный чат — генерация идёт сюда"></span>' : ''}
           <h3>${esc(c.name)}</h3><span class="cnt2">${runs.length || ''}</span>
+          ${runs.length ? `<button class="chdel" data-clearchat="${esc(proj.id)}|${esc(c.id)}" data-cnt="${runs.length}" title="Удалить все прогоны этого чата">🗑</button>` : ''}
         </div>
         <div class="chatrow">${runs.map(runCard).join('') ||
-          '<div class="chatempty">пусто — кликните по заголовку чата (станет активным) и сгенерируйте выше</div>'}</div>
+          '<div class="chatempty">пусто — сгенерируйте анимацию выше, она попадёт в этот чат</div>'}</div>
       </div>`;
     }
   }
@@ -2061,16 +2143,31 @@ function renderRuns() {
 
 function bindRunCards() {
   $('resGrid').querySelectorAll('.chathead').forEach(h => h.onclick = async e => {
+    if (e.target.closest('.chdel')) return;
     const sec = h.closest('.chatsec');
-    curProject = sec.dataset.proj; curChat = sec.dataset.chat; viewAllChats = false;
+    curProject = sec.dataset.proj; curChat = sec.dataset.chat; viewAllChats = false; chatFocus = true;
     localStorage.setItem('proj', curProject); localStorage.setItem('chat', curChat);
-    renderNav(); loadRuns();
+    renderNav(); renderRuns(); loadRuns();
   });
   const bind = (sel, fn) => $('resGrid').querySelectorAll(sel).forEach(b => b.onclick = e => { e.stopPropagation(); fn(b); });
   bind('[data-play]', b => { const [mp4, name, p] = b.dataset.play.split('|'); playVideo(name, mp4, p); });
   bind('[data-rerun]', b => rerun(b.dataset.rerun));
   bind('[data-folder]', b => b.dataset.folder && openFolder(b.dataset.folder));
   bind('[data-loop]', b => { const [run, p] = b.dataset.loop.split('|'); selectRun(run, p); });
+  bind('[data-del]', b => {
+    const run = b.dataset.del;
+    if (!confirm('Удалить прогон «' + run + '»? Файлы на диске будут удалены безвозвратно.')) return;
+    api('/api/run-delete', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({run})})
+      .then(() => loadRuns())
+      .catch(e => alert('Не удалось удалить: ' + e.message));
+  });
+  bind('[data-clearchat]', b => {
+    const [project, chat] = b.dataset.clearchat.split('|');
+    if (!confirm('Удалить все прогоны в этом чате (' + b.dataset.cnt + ' шт.)? Файлы на диске будут удалены безвозвратно.')) return;
+    api('/api/chat-clear', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({project, chat})})
+      .then(() => { loadRuns(); pollJobs(); })
+      .catch(e => alert('Не удалось удалить: ' + e.message));
+  });
   $('resGrid').querySelectorAll('.rmenu > button').forEach(b =>
     b.onclick = e => { e.stopPropagation(); b.parentElement.classList.toggle('open'); });
 }
@@ -2157,6 +2254,37 @@ $('drop').ondragleave = () => $('drop').classList.remove('hover');
 $('drop').ondrop = e => { e.preventDefault(); $('drop').classList.remove('hover'); upload(e.dataTransfer.files[0]); };
 $('existing').onchange = () => setImage($('existing').value || null);
 
+function setEndImage(name) {
+  endImage = name;
+  if (name) {
+    $('endImg').src = fileUrl('inputs/' + name);
+    $('endImg').classList.remove('hidden');
+    $('endClear').classList.remove('hidden');
+    $('endHint').classList.add('hidden');
+  } else {
+    $('endImg').classList.add('hidden');
+    $('endClear').classList.add('hidden');
+    $('endHint').classList.remove('hidden');
+  }
+  $('loopChk').disabled = !!endImage;
+  if (endImage) $('loopChk').checked = false;
+}
+$('endDrop').onclick = e => { if (e.target.id !== 'endClear') $('endFile').click(); };
+$('endClear').onclick = e => { e.stopPropagation(); setEndImage(null); };
+$('endFile').onchange = e => e.target.files[0] && uploadEnd(e.target.files[0]);
+$('endDrop').ondragover = e => { e.preventDefault(); $('endDrop').classList.add('hover'); };
+$('endDrop').ondragleave = () => $('endDrop').classList.remove('hover');
+$('endDrop').ondrop = e => { e.preventDefault(); $('endDrop').classList.remove('hover'); uploadEnd(e.dataTransfer.files[0]); };
+
+async function uploadEnd(file) {
+  if (!file.name.toLowerCase().endsWith('.png')) { alert('Нужен PNG'); return; }
+  const fd = new FormData(); fd.append('file', file);
+  try {
+    const info = await api('/api/upload', { method: 'POST', body: fd });
+    setEndImage(info.name);
+  } catch (e) { alert('Ошибка загрузки: ' + e.message); }
+}
+
 async function upload(file) {
   if (!file.name.toLowerCase().endsWith('.png')) { alert('Нужен PNG'); return; }
   const fd = new FormData(); fd.append('file', file);
@@ -2227,7 +2355,7 @@ $('go').onclick = async () => {
                              prompt: customText || undefined,
                              preset, bg: bgVal,
                              length: durFrames(), fps: durFrames() / +$('lengthSel').value,
-                             loop: $('loopChk').checked, outdir }) });
+                             loop: $('loopChk').checked, end_image: endImage || undefined, outdir }) });
     tab = 'queue'; syncTabs(); pollJobs(); loadRuns();
   } catch (e) { alert(e.message); }
   $('go').disabled = !currentImage;
@@ -2268,7 +2396,7 @@ function renderJobs() {
     return;
   }
   $('queueList').innerHTML = list.map(j => {
-    const meta = `${j.length ?? 97} кадров · ${+((j.fps ?? 24)).toFixed(2)} fps${j.loop ? ' · 🔁' : ''} · seed: ${j.seed}`;
+    const meta = `${j.length ?? 97} кадров · ${+((j.fps ?? 24)).toFixed(2)} fps${j.loop ? ' · 🔁' : ''}${j.end ? ' · от→до' : ''} · seed: ${j.seed}`;
     const pct = j.progress && j.progress[1] ? Math.round(j.progress[0] / j.progress[1] * 100) : null;
     const elapsed = (Date.now() / 1000 - j.started);
     let stat, bar = '';
@@ -2318,7 +2446,7 @@ async function rerun(runName) {
                              bg: r.bg || 'green', outdir: r.dir || 'outputs',
                              project: r.project || curProject, chat: r.chat || curChat,
                              prompt: r.preset === 'custom' ? r.prompt : undefined,
-                             length: r.frames || 97, fps: r.fps ?? 24, loop: !!r.loop }) });
+                             length: r.frames || 97, fps: r.fps ?? 24, loop: !!r.loop, end_image: r.end || undefined }) });
     tab = 'queue'; syncTabs(); pollJobs();
   } catch (e) { alert(e.message); }
 }
@@ -2680,6 +2808,8 @@ def main():
     app.router.add_get('/api/jobs', handle_jobs)
     app.router.add_post('/api/cancel', handle_cancel)
     app.router.add_post('/api/clear', handle_clear)
+    app.router.add_post('/api/run-delete', handle_run_delete)
+    app.router.add_post('/api/chat-clear', handle_chat_clear)
     app.router.add_post('/api/pick-folder', handle_pick_folder)
     app.router.add_get('/api/comfy-status', handle_comfy_status)
     app.router.add_get('/api/runs', handle_runs)
