@@ -624,7 +624,9 @@ def is_local(request):
     return host in ('127.0.0.1', '::1', 'localhost')
 
 async def handle_server_info(request):
+    token = request.headers.get('X-Auth', '') or request.cookies.get('animator_auth', '')
     info = {'name': socket.gethostname(), 'pin': bool(server_pin()),
+            'pin_ok': (not server_pin()) or token == pin_token(),
             'pin_value': server_pin() if is_local(request) else None,
             'remote_client': not is_local(request),
             'comfy': False, 'gpu': None, 'vram_total_gb': None, 'vram_free_gb': None,
@@ -1582,6 +1584,7 @@ let tree = {projects: []}, curProject = null, curChat = null, viewAllChats = fal
 let authToken = localStorage.getItem('authToken') || '';
 let BASE = localStorage.getItem('srvBase') || '';
 async function api(path, opts) {
+  await waitBoot();
   opts = opts || {};
   opts.headers = Object.assign({}, opts.headers, authToken ? {'X-Auth': authToken} : {});
   const r = await fetch(BASE + path, opts);
@@ -2146,7 +2149,10 @@ async function pollJobs() {
     if (done !== lastDoneCount) { lastDoneCount = done; loadRuns(); }
   } catch (e) {}
 }
-setInterval(pollJobs, 1500);
+let bootDone = false;
+let bootWaiters = [];
+function markBooted() { bootDone = true; bootWaiters.forEach(f => f()); bootWaiters = []; }
+function waitBoot() { return bootDone ? Promise.resolve() : new Promise(r => bootWaiters.push(r)); }
 
 function renderJobs() {
   const active = lastJobs.filter(j => j.status === 'running');
@@ -2493,8 +2499,20 @@ function initModeChooser() {
     };
   });
 }
-initModeChooser().then(() => initServerBadge()).then(() => { checkSetup(); loadTree(false).then(loadRuns()); });
-loadPresets(); loadInputs(); pollJobs();
+initModeChooser()
+  .then(() => initServerBadge())
+  .then(async () => {
+    const si = await fetch(BASE + '/api/server-info').then(r => r.ok ? r.json() : null).catch(() => null);
+    if (si && si.pin && !si.pin_ok) {
+      await new Promise(res => {
+        askPin();
+        const t = setInterval(() => {
+          if ($('pinModal').classList.contains('hidden')) { clearInterval(t); res(); }
+        }, 300);
+      });
+    }
+  })
+  .then(() => { markBooted(); checkSetup(); loadPresets(); loadInputs(); pollJobs(); loadTree(false).then(loadRuns()); });
 </script>
 </body></html>"""
 
