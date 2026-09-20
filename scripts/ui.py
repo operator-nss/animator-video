@@ -97,6 +97,7 @@ NODE_NAMES = {
 }
 JOBS = {}
 COMFY_PROCESS = None
+COMFY_STARTING = False
 MODELS = [
     ('diffusion_models', 'hunyuanvideo1.5_480p_i2v_step_distilled_fp8_scaled.safetensors'),
     ('text_encoders', 'qwen_2.5_vl_7b_fp8_scaled.safetensors'),
@@ -263,6 +264,53 @@ def comfy_log_tail():
     except Exception:
         return ''
 
+async def comfy_is_up(timeout=1.5):
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f'{COMFY_URL}/system_stats', timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+                return resp.status == 200
+    except Exception:
+        return False
+
+def comfy_installed():
+    return ((ROOT/'runtime/ComfyUI/main.py').is_file()
+            and (ROOT/'.venv/Lib/site-packages/torch').is_dir())
+
+async def _launch_comfy():
+    global COMFY_PROCESS
+    (ROOT/'outputs').mkdir(parents=True, exist_ok=True)
+    with (ROOT/'outputs/comfyui-server.log').open('ab') as stdout_log, \
+         (ROOT/'outputs/comfyui-server.err.log').open('ab') as stderr_log:
+        COMFY_PROCESS = await asyncio.create_subprocess_exec(
+            'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', str(ROOT/'start-comfyui.ps1'), cwd=str(ROOT),
+            stdout=stdout_log, stderr=stderr_log,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+
+async def ensure_comfy(wait_seconds=180):
+    """ComfyUI должен работать: при необходимости запустить и дождаться готовности."""
+    global COMFY_STARTING
+    if await comfy_is_up():
+        return True
+    if not comfy_installed():
+        return False
+    if not COMFY_STARTING:
+        COMFY_STARTING = True
+        try:
+            await _launch_comfy()
+        except Exception:
+            COMFY_STARTING = False
+            raise
+    try:
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
+            await asyncio.sleep(2)
+            if await comfy_is_up():
+                return True
+        return False
+    finally:
+        COMFY_STARTING = False
+
 async def setup_all_task():
     global COMFY_PROCESS
     SETUP.update({'running': True, 'done': False, 'error': None, 'step': None,
@@ -319,33 +367,13 @@ async def setup_all_task():
         else:
             SETUP['steps']['models'] = 'ok'
         # 5. start ComfyUI
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(f'{COMFY_URL}/system_stats', timeout=aiohttp.ClientTimeout(total=3)):
-                    SETUP['steps']['server'] = 'ok'
-        except Exception:
+        if await comfy_is_up(timeout=3):
+            SETUP['steps']['server'] = 'ok'
+        else:
             SETUP['steps']['server'] = 'run'
             SETUP['step'] = 'Запуск ComfyUI'
             setup_log('▶ Запуск ComfyUI (до минуты)')
-            (ROOT/'outputs').mkdir(parents=True, exist_ok=True)
-            with (ROOT/'outputs/comfyui-server.log').open('ab') as stdout_log, \
-                 (ROOT/'outputs/comfyui-server.err.log').open('ab') as stderr_log:
-                COMFY_PROCESS = await asyncio.create_subprocess_exec(
-                    'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
-                    '-File', str(ROOT/'start-comfyui.ps1'), cwd=str(ROOT),
-                    stdout=stdout_log, stderr=stderr_log,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-            up = False
-            for _ in range(90):
-                await asyncio.sleep(2)
-                try:
-                    async with aiohttp.ClientSession() as session:
-                        async with session.get(f'{COMFY_URL}/system_stats', timeout=aiohttp.ClientTimeout(total=3)):
-                            up = True
-                            break
-                except Exception:
-                    pass
-            if not up:
+            if not await ensure_comfy():
                 tail = comfy_log_tail()
                 raise RuntimeError('ComfyUI не поднялся за 3 минуты. Хвост лога:\n' + tail)
             SETUP['steps']['server'] = 'ok'
@@ -378,7 +406,7 @@ async def handle_readiness(request):
         'kitchen': (ROOT/'.venv/Lib/site-packages/comfy_kitchen').is_dir(),
         'custom_node': (ROOT/'runtime/ComfyUI/custom_nodes/animator_loop.py').is_file(),
         'models': models, 'all_models_ok': all(m['ok'] for m in models),
-        'server_up': server_up, 'downloading': SETUP['running'],
+        'server_up': server_up, 'downloading': SETUP['running'], 'comfy_starting': COMFY_STARTING,
     })
 
 async def handle_setup_run(request):
@@ -878,6 +906,8 @@ async def handle_generate(request):
     graph = build_workflow(comfy_input.name, prompt, seed, f'{source.stem}-{preset}', bg, length, fps, loop)
     (ROOT/'outputs'/run_name/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')
     client_id = uuid.uuid4().hex
+    if not await ensure_comfy():
+        raise web.HTTPServiceUnavailable(text='ComfyUI не запускается — подробности в outputs/comfyui-server.err.log')
     try:
         async with aiohttp.ClientSession() as session:
             async with session.post(f'{COMFY_URL}/prompt', json={'prompt': graph, 'client_id': client_id}) as resp:
@@ -1032,6 +1062,7 @@ async def handle_file(request):
 
 async def on_startup(app):
     (ROOT/'inputs').mkdir(parents=True, exist_ok=True)
+    asyncio.create_task(ensure_comfy())
     await asyncio.sleep(0.5)
     webbrowser.open(f'http://127.0.0.1:{PORT}')
 
@@ -2418,6 +2449,7 @@ let setupTimer = null;
 async function checkSetup() {
   let r;
   try { r = await api('/api/readiness'); } catch (e) { return; }
+  if (r.comfy_starting) return;  // ComfyUI поднимается автоматически — окно настройки не нужно
   const allOk = r.all_models_ok && r.comfy_dir && r.server_up && r.deps && r.kitchen && r.custom_node;
   if (!allOk) {
     $('setupModal').classList.remove('hidden');
@@ -2620,7 +2652,7 @@ initModeChooser()
       });
     }
   })
-  .then(() => { markBooted(); checkSetup(); loadPresets(); loadInputs(); pollJobs(); loadTree(false).then(loadRuns()); });
+  .then(() => { markBooted(); checkSetup(); loadPresets(); loadInputs(); pollJobs(); setInterval(pollJobs, 1500); setInterval(initServerBadge, 15000); loadTree(false).then(loadRuns()); });
 </script>
 </body></html>"""
 
