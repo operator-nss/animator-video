@@ -29,15 +29,19 @@ def fit_box(width, height):
     scale = min(FIT / width, FIT / height)
     return max(1, round(width * scale)), max(1, round(height * scale))
 
-def workflow(image, prompt, seed, name, bg='green', length=97, fps=24, loop=False, end_image=None):
+def workflow(image, prompt, seed, name, bg='green', length=97, fps=24, loop=False, end_image=None, scale=1.0):
     def node(kind, **inputs):
         return {'class_type': kind, 'inputs': inputs}
     if (length - 1) % 4 or not 9 <= length <= 16384:
         raise ValueError('length must be 4k+1 frames (49, 97, 121, ...)')
+    if not 0.2 <= scale <= 1.25:
+        raise ValueError('scale must be between 0.2 and 1.25')
     chroma = CHROMA[bg]
     with Image.open(ROOT/'runtime/ComfyUI/input'/image) as source:
         width, height = source.size
     fit_w, fit_h = fit_box(width, height)
+    # User zoom relative to the auto-fit box; capped by the canvas so edges never clip
+    fit_w, fit_h = min(CANVAS, max(1, round(fit_w * scale))), min(CANVAS, max(1, round(fit_h * scale)))
     x, y = (CANVAS - fit_w) // 2, (CANVAS - fit_h) // 2
     i2v_inputs = dict(positive=['7', 0], negative=['8', 0], vae=['3', 0], width=CANVAS, height=CANVAS,
                       length=length, batch_size=1, start_image=['21', 0], clip_vision_output=['6', 0])
@@ -46,8 +50,8 @@ def workflow(image, prompt, seed, name, bg='green', length=97, fps=24, loop=Fals
         with Image.open(ROOT/'runtime/ComfyUI/input'/end_image) as source:
             end_w, end_h = source.size
         # Same scale as the start image, so a pair keeps the object's true relative size
-        scale = min(FIT / width, FIT / height)
-        end_fit_w, end_fit_h = max(1, round(end_w * scale)), max(1, round(end_h * scale))
+        fit_scale = min(FIT / width, FIT / height)
+        end_fit_w, end_fit_h = min(CANVAS, max(1, round(end_w * fit_scale * scale))), min(CANVAS, max(1, round(end_h * fit_scale * scale)))
         end_x, end_y = (CANVAS - end_fit_w) // 2, (CANVAS - end_fit_h) // 2
         i2v_inputs['end_image'] = ['29', 0]
         end_nodes = {
@@ -100,6 +104,7 @@ if __name__ == '__main__':
     parser.add_argument('--fps', type=float, default=24.0, help='Output video fps (playback speed)')
     parser.add_argument('--loop', action='store_true', help='Pin the last frame to the start image (custom node)')
     parser.add_argument('--end-image', type=Path, default=None, help='Optional PNG of the last frame (first->last animation; overrides --loop)')
+    parser.add_argument('--scale', type=float, default=1.0, help='Source zoom on the canvas, 0.2-1.25 (below 1 leaves extra chroma margin so the animation is not clipped)')
     parser.add_argument('--seed', type=int, default=19092026)
     parser.add_argument('--url', default='http://127.0.0.1:8188')
     args = parser.parse_args()
@@ -115,7 +120,7 @@ if __name__ == '__main__':
         end_name = args.end_image.name
     name = f'{args.image.stem}-{args.preset}'
     prompt = prompt_file.read_text(encoding='utf-8').replace('{chroma}', CHROMA_TEXT[args.bg])
-    graph = workflow(dest.name, prompt, args.seed, name, args.bg, args.length, args.fps, args.loop, end_name)
+    graph = workflow(dest.name, prompt, args.seed, name, args.bg, args.length, args.fps, args.loop, end_name, args.scale)
     run = ROOT/'outputs'/f'{name}-{args.seed}'
     run.mkdir(parents=True, exist_ok=True)
     (run/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')

@@ -98,6 +98,7 @@ NODE_NAMES = {
 JOBS = {}
 COMFY_PROCESS = None
 COMFY_STARTING = False
+SHUTDOWN = {'armed': False, 'at': None, 'fired': False}  # «выключить ПК после очереди»
 MODELS = [
     ('diffusion_models', 'hunyuanvideo1.5_480p_i2v_step_distilled_fp8_scaled.safetensors'),
     ('text_encoders', 'qwen_2.5_vl_7b_fp8_scaled.safetensors'),
@@ -877,6 +878,12 @@ async def handle_generate(request):
     length = int(body.get('length', 97))
     fps = round(float(body.get('fps', 24)), 3)
     loop = bool(body.get('loop', False))
+    try:
+        scale = round(float(body.get('scale', 1)), 3)
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text='Масштаб должен быть числом')
+    if not 0.2 <= scale <= 1.25:
+        raise web.HTTPBadRequest(text='Масштаб от 20% до 125%')
     if (length - 1) % 4 or not 9 <= length <= 16384:
         raise web.HTTPBadRequest(text='Число кадров должно быть 4k+1 (49, 73, 97, 121)')
     if not 1 <= fps <= 120:
@@ -915,7 +922,7 @@ async def handle_generate(request):
         prompt = custom_prompt.replace('{chroma}', CHROMA_TEXT[bg]) + ' ' + CHROMA_TAIL[bg]
     else:
         prompt = (ROOT/'workflows/prompts'/f'{preset}.txt').read_text(encoding='utf-8').replace('{chroma}', CHROMA_TEXT[bg])
-    graph = build_workflow(comfy_input.name, prompt, seed, f'{source.stem}-{preset}', bg, length, fps, loop, end_input_name)
+    graph = build_workflow(comfy_input.name, prompt, seed, f'{source.stem}-{preset}', bg, length, fps, loop, end_input_name, scale)
     (ROOT/'outputs'/run_name/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')
     client_id = uuid.uuid4().hex
     if not await ensure_comfy():
@@ -932,7 +939,8 @@ async def handle_generate(request):
     JOBS[job_id] = {'id': job_id, 'status': 'running', 'node': None, 'error': None, 'progress': None,
                      'run': run_name, 'mp4': None, 'suggestion': None, 'queue_pos': None,
                      'image': source.name, 'seed': seed, 'preset': preset, 'outdir': str(outdir),
-                     'length': length, 'fps': fps, 'loop': loop, 'end': end_input_name, 'project': project, 'chat': chat,
+                     'length': length, 'fps': fps, 'loop': loop, 'end': end_input_name, 'scale': scale,
+                     'project': project, 'chat': chat,
                      'thumb': f'inputs/{source.name}', 'prompt_id': submitted['prompt_id'],
                      'started': time.time(), 'finished': None, 'cancelling': False}
     asyncio.create_task(track_job(job_id, submitted['prompt_id'], run_name, client_id))
@@ -968,6 +976,58 @@ async def handle_clear(request):
     for key in [k for k, v in JOBS.items() if v['status'] in ('done', 'error', 'cancelled')]:
         del JOBS[key]
     return web.json_response({'ok': True})
+
+def shutdown_grace():
+    """Пауза после опустения очереди до выключения (сек); ANIMATOR_SHUTDOWN_GRACE — для тестов."""
+    try:
+        return max(1, int(os.environ.get('ANIMATOR_SHUTDOWN_GRACE') or 60))
+    except ValueError:
+        return 60
+
+async def power_off():
+    """Выключить ПК. ANIMATOR_SHUTDOWN_DRY=1 — только отметка в outputs/shutdown.log, без выключения (тесты)."""
+    dry = bool(os.environ.get('ANIMATOR_SHUTDOWN_DRY'))
+    try:
+        with (ROOT/'outputs/shutdown.log').open('a', encoding='utf-8') as log:
+            log.write(time.strftime('%Y-%m-%d %H:%M:%S') + (' [DRY, тест — выключения не было]' if dry else '') + ' очередь генераций завершена\n')
+    except OSError:
+        pass
+    if dry:
+        return
+    args = (['shutdown', '/s', '/t', '30', '/c', 'Animator: очередь генераций завершена'] if os.name == 'nt'
+            else ['shutdown', '-h', 'now'])
+    try:
+        await asyncio.create_subprocess_exec(*args,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+    except Exception as exc:
+        print('Выключение не удалось:', exc, flush=True)
+
+async def shutdown_watcher():
+    """Взведён флаг → ждать опустения очереди → отсчёт (сбрасывается новой задачей) → выключить ПК."""
+    while True:
+        await asyncio.sleep(1)
+        if not SHUTDOWN['armed'] or SHUTDOWN['fired']:
+            SHUTDOWN['at'] = None
+            continue
+        if any(j['status'] == 'running' for j in JOBS.values()):
+            SHUTDOWN['at'] = None
+            continue
+        if SHUTDOWN['at'] is None:
+            SHUTDOWN['at'] = time.time() + shutdown_grace()
+        elif time.time() >= SHUTDOWN['at']:
+            SHUTDOWN['fired'] = True
+            await power_off()
+
+def shutdown_state():
+    return {'armed': SHUTDOWN['armed'], 'at': SHUTDOWN['at'], 'fired': SHUTDOWN['fired'],
+            'grace': shutdown_grace(), 'dry': bool(os.environ.get('ANIMATOR_SHUTDOWN_DRY')),
+            'running': sum(1 for j in JOBS.values() if j['status'] == 'running')}
+
+async def handle_shutdown(request):
+    if request.method == 'POST':
+        body = await request.json()
+        SHUTDOWN.update({'armed': bool(body.get('enabled')), 'at': None, 'fired': False})
+    return web.json_response(shutdown_state())
 
 def delete_runs(names):
     """Delete run directories plus their registry/job entries; runs still generating are skipped."""
@@ -1116,6 +1176,7 @@ async def handle_file(request):
 
 async def on_startup(app):
     (ROOT/'inputs').mkdir(parents=True, exist_ok=True)
+    asyncio.create_task(shutdown_watcher())
     asyncio.create_task(ensure_comfy())
     await asyncio.sleep(0.5)
     webbrowser.open(f'http://127.0.0.1:{PORT}')
@@ -1283,6 +1344,7 @@ h1 { font-size:20px; margin:0; }
 .endtitle { font-size:13px; color:var(--text); }
 .endtitle .note { color:var(--muted); font-weight:400; }
 .checker img { max-width:100%; max-height:320px; object-fit:contain; }
+.checker canvas { max-width:100%; max-height:320px; border-radius:6px; }
 .checker .hint { color:var(--muted); text-align:center; padding:20px; line-height:1.5; }
 .checker .close { position:absolute; top:8px; right:8px; width:26px; height:26px; border-radius:50%;
   background:rgba(13,17,23,.8); color:var(--muted); display:flex; align-items:center; justify-content:center; }
@@ -1329,6 +1391,11 @@ select option { background-color:#1a2230; color:#f0f4f8; }
 .btn-primary:hover { background:var(--accent2); }
 .btn-primary:disabled { background:#2a3a51; box-shadow:none; cursor:default; }
 .caption { color:var(--muted); font-size:12.5px; }
+
+.sdbanner { position:fixed; left:50%; transform:translateX(-50%); bottom:18px; z-index:400;
+  display:flex; align-items:center; gap:14px; background:#1f1a0e; border:1px solid #a16207;
+  color:var(--text); border-radius:12px; padding:10px 16px; font-size:13.5px;
+  box-shadow:var(--shadow); max-width:min(92vw, 680px); white-space:nowrap; }
 
 .qtabs { display:flex; gap:8px; align-items:center; margin-bottom:12px; }
 .qtab { background:transparent; color:var(--muted); padding:7px 14px; border-radius:8px;
@@ -1534,10 +1601,15 @@ img.wide { width:420px; border-radius:6px;
   <div class="panel preview">
     <div class="checker" id="drop">
       <div class="hint" id="dropHint">Перетащите PNG персонажа<br>с прозрачным фоном<br>или кликните для выбора</div>
-      <img id="charImg" class="hidden" alt="персонаж">
+      <canvas id="charCanvas" width="480" height="480" class="hidden" title="Так картинку увидит модель"></canvas>
       <button class="close hidden" id="charClear" title="Убрать">×</button>
     </div>
     <input type="file" id="file" accept="image/png" class="hidden">
+    <div class="slider">
+      <div class="srow"><span class="sname">масштаб персонажа</span><span class="sval" id="scaleVal">100%</span></div>
+      <input type="range" id="scaleSel" min="40" max="110" step="1" value="100">
+    </div>
+    <div class="note" style="font-size:12px;line-height:1.4;margin-top:-4px">уменьшите, если анимация не помещается в кадр — по краям появится запас фона</div>
     <button class="btn-outlined" id="btnReplace">🖼 Заменить изображение</button>
     <select id="existing"><option value="">…или выбрать из готовых в inputs</option></select>
     <div class="endtitle">последний кадр <span class="note">(опционально — анимация «от → до»: шипы, двери, сундуки)</span></div>
@@ -1591,6 +1663,8 @@ img.wide { width:420px; border-radius:6px;
           <input id="outDir" style="flex:1;min-width:240px" title="Куда переносить готовые прогоны">
           <button class="dice" id="pickDir" title="Выбрать папку">📂</button>
         </span></label>
+      <label class="chkrow" id="sdRow" title="ПК выключится, когда все задачи очереди завершатся; до самого выключения можно передумать">
+        <input type="checkbox" id="sdChk"> ⏻ выключить ПК после очереди</label>
     </div>
     <div class="caption">Задача будет поставлена в очередь; ходьба/бег/стояние — циклы, атака/урон/смерть — одноразовые. Прогон создаётся в outputs и по готовности переносится в выбранную папку. Длительность — ровно целые секунды: fps готового видео подбирается автоматически (24–25), генерация всегда 24 к/с.</div>
   </div>
@@ -1648,6 +1722,11 @@ img.wide { width:420px; border-radius:6px;
 </section>
 
 </main>
+</div>
+
+<div class="sdbanner hidden" id="sdBanner">
+  <span id="sdText"></span>
+  <button class="btn-ghost" id="sdCancel">Отменить</button>
 </div>
 
 <div class="modal hidden" id="playerModal">
@@ -1726,6 +1805,7 @@ img.wide { width:420px; border-radius:6px;
       <li>Клик по чату (слева или по заголовку в результатах) показывает генерации только этого чата; «← все чаты проекта» возвращает полный список.</li>
       <li>🗑 в меню карточки (⋯) удаляет один прогон, 🗑 у заголовка чата — все прогоны чата сразу. Файлы удаляются с диска.</li>
       <li>«Игровой цикл…» в меню карточки — подобрать зацикленный диапазон и экспортировать прозрачные кадры и атлас.</li>
+      <li>Чекбокс «⏻ выключить ПК после очереди» — компьютер выключится, когда завершится последняя задача; внизу появляется плашка с отсчётом и кнопкой «Отменить».</li>
     </ul>
   </div>
 </div>
@@ -2230,15 +2310,32 @@ function presetChip(p, cls) {
   return `<span class="chip${one ? ' one' : ''}${cls ? ' ' + cls : ''}">${PRESET_ICON[p] || '🎬'} ${PRESET_RU[p] || p}</span>`;
 }
 
+const CHROMA_HEX = { green:'#00ff00', blue:'#0000ff', magenta:'#ff00ff' };
+const charSrc = new Image();
+charSrc.onload = drawChar;
+// Mirrors generate.py: fit into 448, apply the zoom slider, center on the 480 canvas
+function drawChar() {
+  const cv = $('charCanvas');
+  if (!currentImage || !charSrc.naturalWidth) { cv.classList.add('hidden'); return; }
+  cv.classList.remove('hidden');
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = CHROMA_HEX[bgVal];
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  const k = Math.min(448 / charSrc.naturalWidth, 448 / charSrc.naturalHeight) * (+$('scaleSel').value / 100);
+  const w = Math.min(cv.width, Math.max(1, Math.round(charSrc.naturalWidth * k)));
+  const h = Math.min(cv.height, Math.max(1, Math.round(charSrc.naturalHeight * k)));
+  ctx.drawImage(charSrc, Math.round((cv.width - w) / 2), Math.round((cv.height - h) / 2), w, h);
+}
+
 function setImage(name) {
   currentImage = name;
   if (name) {
-    $('charImg').src = fileUrl('inputs/' + name);
-    $('charImg').classList.remove('hidden');
+    const url = fileUrl('inputs/' + name);
+    if (charSrc.src === url) drawChar(); else charSrc.src = url;
     $('charClear').classList.remove('hidden');
     $('dropHint').classList.add('hidden');
   } else {
-    $('charImg').classList.add('hidden');
+    $('charCanvas').classList.add('hidden');
     $('charClear').classList.add('hidden');
     $('dropHint').classList.remove('hidden');
     $('existing').value = '';
@@ -2307,6 +2404,7 @@ let bgVal = 'green';
 $('bgSeg').querySelectorAll('button').forEach(b => b.onclick = () => {
   bgVal = b.dataset.bg;
   $('bgSeg').querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b));
+  drawChar();
 });
 function bindRange(el, badge, fmt) {
   const upd = () => {
@@ -2319,6 +2417,10 @@ function bindRange(el, badge, fmt) {
 }
 function setRange(id, v) { const el = $(id); el.value = v; el.dispatchEvent(new Event('input')); }
 bindRange($('lengthSel'), null, null);
+bindRange($('scaleSel'), $('scaleVal'), v => v + '%');
+$('scaleSel').addEventListener('input', () => { localStorage.setItem('charScale', $('scaleSel').value); drawChar(); });
+const savedScale = +localStorage.getItem('charScale');
+if (savedScale >= 40 && savedScale <= 110) setRange('scaleSel', savedScale);
 function durFrames() { return +$('lengthSel').value * 24 + 1; }
 function updLen() {
   const d = +$('lengthSel').value, frames = durFrames();
@@ -2354,6 +2456,7 @@ $('go').onclick = async () => {
                              seed: $('seedRnd').checked ? Math.floor(Math.random() * 1e8) : (+$('seed').value || 0),
                              prompt: customText || undefined,
                              preset, bg: bgVal,
+                             scale: +$('scaleSel').value / 100,
                              length: durFrames(), fps: durFrames() / +$('lengthSel').value,
                              loop: $('loopChk').checked, end_image: endImage || undefined, outdir }) });
     tab = 'queue'; syncTabs(); pollJobs(); loadRuns();
@@ -2378,6 +2481,42 @@ async function pollJobs() {
     if (done !== lastDoneCount) { lastDoneCount = done; loadRuns(); }
   } catch (e) {}
 }
+
+let sdState = null;
+async function pollShutdown() {
+  try { sdState = await api('/api/shutdown'); renderSd(); } catch (e) {}
+}
+function renderSd() {
+  if (!sdState) return;
+  $('sdChk').checked = !!sdState.armed && !sdState.fired;
+  if (!sdState.armed && !sdState.fired) { $('sdBanner').classList.add('hidden'); return; }
+  let text;
+  if (sdState.fired) text = '⏻ Выключение ПК…';
+  else if (sdState.at) text = '⏻ Очередь пуста — выключение ПК через ' + Math.max(0, Math.ceil(sdState.at - Date.now() / 1000)) + ' с';
+  else text = sdState.running ? '⏻ ПК выключится, когда закончатся задачи очереди (в работе: ' + sdState.running + ')'
+                              : '⏻ ПК выключится после завершения очереди';
+  if (sdState.dry) text += ' · тест-режим: выключение отключено';
+  $('sdText').textContent = text;
+  $('sdBanner').classList.remove('hidden');
+}
+$('sdChk').onchange = async () => {
+  const want = $('sdChk').checked;
+  if (want && !confirm('Выключить ПК после завершения всей очереди?\\nПока идут задачи — ПК работает; отключить можно в любой момент до выключения.')) {
+    $('sdChk').checked = false; return;
+  }
+  try {
+    sdState = await api('/api/shutdown', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ enabled: want })});
+  } catch (e) { alert('Не удалось применить: ' + e.message); $('sdChk').checked = !want; return; }
+  renderSd();
+};
+$('sdCancel').onclick = async () => {
+  try {
+    sdState = await api('/api/shutdown', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ enabled: false })});
+    renderSd();
+  } catch (e) {}
+};
 let bootDone = false;
 let bootWaiters = [];
 function markBooted() { bootDone = true; bootWaiters.forEach(f => f()); bootWaiters = []; }
@@ -2396,7 +2535,7 @@ function renderJobs() {
     return;
   }
   $('queueList').innerHTML = list.map(j => {
-    const meta = `${j.length ?? 97} кадров · ${+((j.fps ?? 24)).toFixed(2)} fps${j.loop ? ' · 🔁' : ''}${j.end ? ' · от→до' : ''} · seed: ${j.seed}`;
+    const meta = `${j.length ?? 97} кадров · ${+((j.fps ?? 24)).toFixed(2)} fps${j.loop ? ' · 🔁' : ''}${j.end ? ' · от→до' : ''}${j.scale && j.scale !== 1 ? ' · масштаб ' + Math.round(j.scale * 100) + '%' : ''} · seed: ${j.seed}`;
     const pct = j.progress && j.progress[1] ? Math.round(j.progress[0] / j.progress[1] * 100) : null;
     const elapsed = (Date.now() / 1000 - j.started);
     let stat, bar = '';
@@ -2780,7 +2919,7 @@ initModeChooser()
       });
     }
   })
-  .then(() => { markBooted(); checkSetup(); loadPresets(); loadInputs(); pollJobs(); setInterval(pollJobs, 1500); setInterval(initServerBadge, 15000); loadTree(false).then(loadRuns()); });
+  .then(() => { markBooted(); checkSetup(); loadPresets(); loadInputs(); pollJobs(); setInterval(pollJobs, 1500); pollShutdown(); setInterval(pollShutdown, 1500); setInterval(renderSd, 1000); setInterval(initServerBadge, 15000); loadTree(false).then(loadRuns()); });
 </script>
 </body></html>"""
 
@@ -2808,6 +2947,8 @@ def main():
     app.router.add_get('/api/jobs', handle_jobs)
     app.router.add_post('/api/cancel', handle_cancel)
     app.router.add_post('/api/clear', handle_clear)
+    app.router.add_get('/api/shutdown', handle_shutdown)
+    app.router.add_post('/api/shutdown', handle_shutdown)
     app.router.add_post('/api/run-delete', handle_run_delete)
     app.router.add_post('/api/chat-clear', handle_chat_clear)
     app.router.add_post('/api/pick-folder', handle_pick_folder)
