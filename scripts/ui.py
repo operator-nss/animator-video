@@ -852,7 +852,7 @@ body { font-family: Inter, 'SF Pro Display', 'SF Pro Text', 'Segoe UI', system-u
 .chathead .dot { width:9px; height:9px; border-radius:50%; background:var(--ok); }
 .chathead .hbtn { background:none; border:none; font-size:12px; cursor:pointer; opacity:.75; padding:2px 4px; }
 .chathead .hbtn:hover { opacity:1; }
-.chatrow { display:flex; gap:12px; overflow-x:auto; padding-bottom:8px; }
+.chatrow { display:flex; gap:12px; flex-wrap:wrap; padding-bottom:8px; }
 .chatrow .rcard { width:225px; flex:none; }
 .chatempty { color:var(--muted); font-size:13px; padding:14px; border:1px dashed var(--border); border-radius:10px; }
 .projlabel { color:var(--muted); font-size:12.5px; text-transform:uppercase; letter-spacing:.5px;
