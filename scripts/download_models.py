@@ -26,7 +26,7 @@ def download(folder, name, repo=REPO, prefix="split_files/"):
     partial = target.with_suffix('.partial')
     if not target.exists():
         print(f"Downloading {name}: {info['size']/1e9:.2f} GB", flush=True)
-        fetch(f'https://huggingface.co/{repo}/resolve/main/{remote}', partial, info['size'], workers=12)
+        fetch(f'https://huggingface.co/{repo}/resolve/main/{remote}', partial, info['size'], workers=4)
         if partial.stat().st_size != info['size']:
             raise RuntimeError(f'Wrong download size: {name}')
         check = partial

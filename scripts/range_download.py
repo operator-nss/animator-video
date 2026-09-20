@@ -18,7 +18,12 @@ def fetch(url, target, size, workers=8):
         if path.exists() and path.stat().st_size == end-start+1:
             return path
         url_part = url + ('&' if '?' in url else '?') + f'part={index}'
-        subprocess.run(['curl.exe', '-L', '--fail', '--silent', '--show-error', '--retry', '5', '--max-time', '180', '--range', f'{start}-{end}', '-o', str(path), url_part], check=True)
+        subprocess.run([
+            'curl.exe', '-L', '--fail', '--silent', '--show-error',
+            '--retry', '8', '--retry-all-errors', '--retry-delay', '2',
+            '--connect-timeout', '30', '--max-time', '300',
+            '--range', f'{start}-{end}', '-o', str(path), url_part,
+        ], check=True)
         if path.stat().st_size != end-start+1:
             raise RuntimeError(f'Unexpected range size: {path}')
         return path

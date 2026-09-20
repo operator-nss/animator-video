@@ -7,6 +7,7 @@ loop hints and export work without it.
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import time
 import uuid
 import webbrowser
 from pathlib import Path
+from urllib.parse import unquote
 
 import aiohttp
 from aiohttp import web
@@ -35,6 +37,7 @@ NODE_NAMES = {
     '13': 'Сохранение кадров', '15': 'Кодирование mp4',
 }
 JOBS = {}
+COMFY_PROCESS = None
 MODELS = [
     ('diffusion_models', 'hunyuanvideo1.5_480p_i2v_step_distilled_fp8_scaled.safetensors'),
     ('text_encoders', 'qwen_2.5_vl_7b_fp8_scaled.safetensors'),
@@ -43,27 +46,118 @@ MODELS = [
     ('vae', 'hunyuanvideo15_vae_fp16.safetensors'),
 ]
 SETUP = {'running': False, 'done': False, 'error': None, 'step': None,
-         'steps': {}, 'lines': []}
+         'steps': {}, 'downloads': {}, 'lines': []}
+
+SIZE_UNITS = {'B': 1, 'KB': 1000, 'MB': 1000**2, 'GB': 1000**3,
+              'KIB': 1024, 'MIB': 1024**2, 'GIB': 1024**3}
+
+def pip_progress_args():
+    """Use pip's machine-readable byte progress when the installed pip supports it."""
+    try:
+        import pip
+        version = tuple(int(part) for part in pip.__version__.split('.')[:2])
+        return ['--progress-bar=raw'] if version >= (26, 0) else []
+    except Exception:
+        return []
+
+def setup_download(step_id, key, name, *, file_name='', total=0, status='queued'):
+    item = SETUP['downloads'].setdefault(key, {
+        'step': step_id, 'name': name, 'file': file_name,
+        'current': 0, 'total': total, 'percent': 0, 'status': status,
+    })
+    item.update({'step': step_id, 'name': name})
+    if file_name:
+        item['file'] = file_name
+    if total:
+        item['total'] = total
+    item['status'] = status
+    return item
+
+def finish_step_downloads(step_id, status='done'):
+    for item in SETUP['downloads'].values():
+        if item.get('step') != step_id or item.get('status') == 'done':
+            continue
+        item['status'] = status
+        if status == 'done':
+            item['percent'] = 100
+            if item.get('total'):
+                item['current'] = item['total']
 
 def setup_log(line):
     line = line.strip()
     if line:
         SETUP['lines'] = (SETUP['lines'] + [line])[-60:]
 
-def setup_parse(line):
-    if line.startswith('Downloading '):
-        name = line.split('Downloading ', 1)[1].split(':')[0]
-        SETUP['steps'].setdefault('models', {})['file:' + name] = 0
-    elif line.startswith('Verified '):
-        SETUP['steps'].setdefault('models', {})['file:' + line.split('Verified ', 1)[1]] = 100
-    elif ' chunks' in line and ':' in line:
-        head, tail = line.rsplit(':', 1)
-        name = head.strip().removesuffix('.partial')
-        try:
-            done, total = tail.strip().split(' ')[0].split('/')
-            SETUP['steps'].setdefault('models', {})['file:' + name] = round(int(done) / max(int(total), 1) * 100)
-        except Exception:
-            pass
+def setup_parse(line, step_id, state):
+    text = line.strip()
+
+    if step_id == 'models':
+        match = re.match(r'^Downloading (.+?):\s*([\d.]+)\s*([KMGT]?B)$', text, re.I)
+        if match:
+            name, amount, unit = match.groups()
+            total = int(float(amount) * SIZE_UNITS.get(unit.upper(), 1))
+            setup_download('models', 'models:' + name, name, file_name=name,
+                           total=total, status='downloading')
+            return
+        if text.startswith('Verified '):
+            name = text.split('Verified ', 1)[1].strip()
+            item = setup_download('models', 'models:' + name, name, file_name=name, status='done')
+            item['percent'] = 100
+            if item.get('total'):
+                item['current'] = item['total']
+            return
+        match = re.match(r'^(.+?)(?:\.partial)?:\s*(\d+)/(\d+)\s+chunks$', text)
+        if match:
+            name, done, count = match.groups()
+            key = next((item_key for item_key, value in SETUP['downloads'].items()
+                        if value.get('step') == 'models' and
+                        Path(value.get('file', '')).stem == name), 'models:' + name)
+            existing = SETUP['downloads'].get(key, {})
+            item = setup_download('models', key, existing.get('name', name),
+                                  file_name=existing.get('file', name), status='downloading')
+            item['percent'] = round(int(done) / max(int(count), 1) * 100)
+            if item.get('total'):
+                item['current'] = round(item['total'] * item['percent'] / 100)
+            if int(done) >= int(count):
+                item['status'] = 'verifying'
+            return
+
+    if step_id in ('torch', 'deps') and text.startswith('Downloading ') and '.metadata' in text:
+        state['active_download'] = None
+        return
+
+    match = re.match(r'^Downloading\s+(.+?)(?:\s+\(([\d.]+)\s+([KMGT]?i?B)\))?$', text, re.I)
+    if match and step_id in ('torch', 'deps'):
+        file_name, amount, unit = match.groups()
+        file_name = unquote(file_name.rsplit('/', 1)[-1])
+        previous = state.get('active_download')
+        if previous and previous in SETUP['downloads']:
+            old = SETUP['downloads'][previous]
+            if old.get('total') and old.get('current', 0) >= old['total']:
+                old['status'] = 'done'
+                old['percent'] = 100
+        lower = file_name.lower()
+        known = next((pkg for pkg in ('torchvision', 'torchaudio', 'torch')
+                      if lower.startswith(pkg + '-')), None)
+        key = f'{step_id}:' + (known or file_name)
+        labels = {'torch': 'PyTorch', 'torchvision': 'TorchVision', 'torchaudio': 'TorchAudio'}
+        label = labels.get(known, re.split(r'-\d', file_name, maxsplit=1)[0].replace('_', ' '))
+        total = int(float(amount) * SIZE_UNITS.get(unit.upper(), 1)) if amount and unit else 0
+        setup_download(step_id, key, label, file_name=file_name, total=total, status='downloading')
+        state['active_download'] = key
+        return
+
+    match = re.match(r'^Progress\s+(\d+)\s+of\s+(\d+)$', text)
+    if match and state.get('active_download') in SETUP['downloads']:
+        current, total = (int(value) for value in match.groups())
+        item = SETUP['downloads'][state['active_download']]
+        item['current'] = current
+        if total:
+            item['total'] = total
+            item['percent'] = min(100, round(current / total * 100))
+        if total and current >= total:
+            item['status'] = 'done'
+            item['percent'] = 100
 
 async def run_step(step_id, label, args, cwd=None, timeout=7200):
     SETUP['steps'][step_id] = 'run'
@@ -76,6 +170,7 @@ async def run_step(step_id, label, args, cwd=None, timeout=7200):
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
     except FileNotFoundError:
         raise RuntimeError('Не найдена команда: ' + args[0])
+    parser_state = {}
     async def reader():
         while True:
             raw = await proc.stdout.readline()
@@ -83,14 +178,17 @@ async def run_step(step_id, label, args, cwd=None, timeout=7200):
                 break
             line = raw.decode('utf-8', errors='replace')
             setup_log(line[:300])
-            setup_parse(line)
+            setup_parse(line, step_id, parser_state)
     try:
         await asyncio.wait_for(asyncio.gather(reader(), proc.wait()), timeout=timeout)
     except asyncio.TimeoutError:
         proc.kill()
+        finish_step_downloads(step_id, 'error')
         raise RuntimeError('Шаг «' + label + '» превысил время ожидания')
     if proc.returncode != 0:
+        finish_step_downloads(step_id, 'error')
         raise RuntimeError('Шаг «' + label + '» завершился с кодом ' + str(proc.returncode) + ' (см. лог)')
+    finish_step_downloads(step_id)
     SETUP['steps'][step_id] = 'ok'
 
 def have_git():
@@ -107,7 +205,9 @@ def comfy_log_tail():
         return ''
 
 async def setup_all_task():
-    SETUP.update({'running': True, 'done': False, 'error': None, 'step': None, 'steps': {}, 'lines': []})
+    global COMFY_PROCESS
+    SETUP.update({'running': True, 'done': False, 'error': None, 'step': None,
+                  'steps': {}, 'downloads': {}, 'lines': []})
     try:
         # 1. git
         if not (ROOT/'runtime/ComfyUI/main.py').is_file():
@@ -131,22 +231,30 @@ async def setup_all_task():
         setup_log('✓ Кастомный узел зацикливания установлен')
         # 3. python deps
         if not (ROOT/'.venv/Lib/site-packages/torch').is_dir():
+            setup_download('torch', 'torch:torch', 'PyTorch')
+            setup_download('torch', 'torch:torchvision', 'TorchVision')
+            setup_download('torch', 'torch:torchaudio', 'TorchAudio')
             await run_step('torch', 'Установка PyTorch (CUDA, ~3 ГБ)',
-                           [sys.executable, '-m', 'pip', 'install', '--no-deps',
+                           [sys.executable, '-m', 'pip', 'install', *pip_progress_args(), '--no-deps',
                             'torch==2.14.0', 'torchvision==0.29.0', 'torchaudio==2.11.0',
                             '--index-url', 'https://download.pytorch.org/whl/cu130'], timeout=3600)
         else:
             SETUP['steps']['torch'] = 'ok'
         bootstrap = ROOT/'runtime/dependencies-bootstrap.txt'
         if not (ROOT/'.venv/Lib/site-packages/comfy_kitchen').is_dir():
-            if not bootstrap.is_file():
-                raise RuntimeError('Не найден runtime/dependencies-bootstrap.txt — верните его из репозитория')
+            requirements = bootstrap if bootstrap.is_file() else ROOT/'runtime/ComfyUI/requirements.txt'
+            if not requirements.is_file():
+                raise RuntimeError('Не найден список зависимостей ComfyUI (requirements.txt)')
             await run_step('deps', 'Установка зависимостей ComfyUI',
-                           [sys.executable, '-m', 'pip', 'install', '-r', str(bootstrap)], timeout=3600)
+                           [sys.executable, '-m', 'pip', 'install', *pip_progress_args(),
+                            '-r', str(requirements)], timeout=3600)
         else:
             SETUP['steps']['deps'] = 'ok'
         # 4. models
-        if models_missing():
+        missing_models = models_missing()
+        if missing_models:
+            for name in missing_models:
+                setup_download('models', 'models:' + name, name, file_name=name)
             await run_step('models', 'Загрузка моделей (21,5 ГБ)',
                            [sys.executable, 'download_models.py'], cwd=str(Path(__file__).parent), timeout=86400)
         else:
@@ -160,15 +268,14 @@ async def setup_all_task():
             SETUP['steps']['server'] = 'run'
             SETUP['step'] = 'Запуск ComfyUI'
             setup_log('▶ Запуск ComfyUI (до минуты)')
-            ps = ("Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass'," +
-                  f"'-File','{ROOT / "start-comfyui.ps1"}' -WorkingDirectory '{ROOT}' -WindowStyle Hidden " +
-                  f"-RedirectStandardOutput '{ROOT / "outputs/comfyui-server.log"}' " +
-                  f"-RedirectStandardError '{ROOT / "outputs/comfyui-server.err.log"}'")
-            proc = await asyncio.create_subprocess_exec(
-                'powershell', '-NoProfile', '-Command', ps,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-            await proc.wait()
+            (ROOT/'outputs').mkdir(parents=True, exist_ok=True)
+            with (ROOT/'outputs/comfyui-server.log').open('ab') as stdout_log, \
+                 (ROOT/'outputs/comfyui-server.err.log').open('ab') as stderr_log:
+                COMFY_PROCESS = await asyncio.create_subprocess_exec(
+                    'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                    '-File', str(ROOT/'start-comfyui.ps1'), cwd=str(ROOT),
+                    stdout=stdout_log, stderr=stderr_log,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
             up = False
             for _ in range(90):
                 await asyncio.sleep(2)
@@ -967,6 +1074,46 @@ select option { background-color:#1a2230; color:#f0f4f8; }
 .qmeta { color:var(--muted); font-size:12.5px; margin:2px 0 6px; }
 .prog { height:6px; background:#0d1117; border-radius:4px; overflow:hidden; }
 .prog .bar { height:100%; background:var(--accent); border-radius:4px; transition:width .5s; }
+.setup-progress { margin-top:14px; padding:14px; background:#0d1420; border:1px solid #26364d;
+  border-radius:12px; box-shadow:inset 0 1px 0 rgba(255,255,255,.025); }
+.setup-progress-head { display:flex; align-items:baseline; justify-content:space-between; gap:12px;
+  margin-bottom:9px; }
+.setup-progress-title { font-size:13px; font-weight:700; color:#e8eef8; }
+.setup-progress-summary { color:#8fa6c5; font-size:12px; white-space:nowrap; }
+.setup-overall { height:10px; background:#080c13; border-radius:999px; overflow:hidden;
+  border:1px solid rgba(82,112,151,.28); }
+.setup-overall > span, .setup-item-fill { display:block; height:100%; border-radius:inherit;
+  background:linear-gradient(90deg,#3182f6,#4eb4ff); transition:width .45s ease; position:relative; }
+.setup-overall.indeterminate > span { width:38% !important; animation:setupSlide 1.35s ease-in-out infinite; }
+.setup-overall > span::after, .setup-item.active .setup-item-fill::after { content:""; position:absolute;
+  inset:0; background:linear-gradient(100deg,transparent 15%,rgba(255,255,255,.35) 50%,transparent 85%);
+  transform:translateX(-120%); animation:setupShine 1.5s ease-in-out infinite; }
+.setup-items { display:flex; flex-direction:column; gap:8px; margin-top:12px; max-height:238px;
+  overflow:auto; padding-right:3px; }
+.setup-item { padding:10px 11px; background:#121b29; border:1px solid #26364d; border-radius:9px; }
+.setup-item.active { border-color:rgba(78,180,255,.52); background:#122033; }
+.setup-item.error { border-color:rgba(239,68,68,.52); }
+.setup-item-top { display:flex; align-items:center; gap:9px; min-width:0; }
+.setup-item-icon { width:20px; height:20px; border-radius:50%; display:grid; place-items:center;
+  flex:0 0 auto; font-size:11px; color:#9db0c9; background:#202d40; }
+.setup-item.active .setup-item-icon { color:#cce8ff; background:#1d5d9c; }
+.setup-item.done .setup-item-icon { color:#b8f4d1; background:#1f6042; }
+.setup-item.error .setup-item-icon { color:#ffd0d0; background:#7d2929; }
+.setup-item-name { font-size:12.5px; font-weight:650; overflow:hidden; text-overflow:ellipsis;
+  white-space:nowrap; flex:1; }
+.setup-item-state { color:#8fa6c5; font-size:11.5px; white-space:nowrap; }
+.setup-item-track { height:6px; background:#080c13; border-radius:999px; overflow:hidden; margin-top:8px; }
+.setup-item-fill { min-width:0; }
+.setup-item.indeterminate .setup-item-fill { width:38% !important; animation:setupSlide 1.35s ease-in-out infinite; }
+.setup-item-file { margin-top:6px; color:#6f829d; font:11px/1.25 Consolas,monospace;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.setup-log { margin-top:10px; color:#8799b2; font-size:12px; }
+.setup-log summary { cursor:pointer; user-select:none; }
+.setup-log pre { max-height:140px; overflow:auto; background:#090e16; border:1px solid var(--border);
+  border-radius:8px; padding:10px; font-size:11.5px; white-space:pre-wrap; color:#b8c6da; }
+@keyframes setupShine { to { transform:translateX(120%); } }
+@keyframes setupSlide { 0% { transform:translateX(-105%); } 50% { transform:translateX(82%); }
+  100% { transform:translateX(245%); } }
 .qstat { color:var(--muted); font-size:12.5px; margin-top:5px; }
 .qstat .err { color:var(--danger); }
 .btn-cancel { background:var(--panel); border:1px solid var(--border); color:var(--danger); padding:7px 12px; }
@@ -1733,7 +1880,7 @@ $('pickDir').onclick = async () => {
   try {
     const r = await api('/api/pick-folder', { method: 'POST' });
     if (r.path) { $('outDir').value = r.path; localStorage.setItem('outDir', r.path); }
-    else { $('outDir').focus(); $('outDir').title = 'Можно ввести путь вручную, например D:\MyGame\anims'; }
+    else { $('outDir').focus(); $('outDir').title = 'Можно ввести путь вручную, например D:\\\\MyGame\\\\anims'; }
   } catch (e) { alert('Не удалось открыть диалог: ' + e.message); }
   $('pickDir').disabled = false;
   $('pickDir').textContent = '📂';
@@ -1848,7 +1995,7 @@ async function rerun(runName) {
 function playVideo(name, mp4, presetId) {
   $('playerTitle').innerHTML = esc(name) + (presetId ? presetChip(presetId, 'intitle') : '');
   $('playerVideo').src = fileUrl(mp4);
-  $('playerVideo').poster = fileUrl(mp4.replace(/[^\\/]*\.mp4$/, 'reference_00001_.png'));
+  $('playerVideo').poster = fileUrl(mp4.replace(/[^\\/]*\\.mp4$/, 'reference_00001_.png'));
   $('playerPath').textContent = mp4;
   $('playerOpen').onclick = () => openFolder(mp4);
   $('playerModal').classList.remove('hidden');
@@ -1892,7 +2039,7 @@ async function selectRun(run, presetHint) {
     $('seamA').src = fileUrl(runDir + '/frame_00001_.png');
     $('seamB').src = fileUrl(runDir + '/frame_' + String(frames).padStart(5, '0') + '_.png');
     setRange('expStart', 0); setRange('expEnd', frames);
-    $('expName').value = run.replace(/-\d+$/, '') + '-loop';
+    $('expName').value = run.replace(/-\\d+$/, '') + '-loop';
     $('loopSuggest').innerHTML = '🔁 Видео сгенерировано с привязкой последнего кадра к первому. ' +
       'Сравните пару: если позы совпадают достаточно — экспортируйте весь диапазон. ' +
       '<span class="spin"></span>Ищу и внутренний цикл…';
@@ -1911,7 +2058,7 @@ async function selectRun(run, presetHint) {
     $('seamA').src = fileUrl(runDir + '/frame_00001_.png');
     $('seamB').src = fileUrl(runDir + '/frame_' + String(frames).padStart(5, '0') + '_.png');
     setRange('expStart', 0); setRange('expEnd', frames);
-    $('expName').value = run.replace(/-\d+$/, '') + '-loop';
+    $('expName').value = run.replace(/-\\d+$/, '') + '-loop';
     return;
   }
   $('loopSuggest').innerHTML = '<span class="spin"></span>Ищу период цикла…';
@@ -1927,7 +2074,7 @@ async function selectRun(run, presetHint) {
     $('seamA').src = fileUrl(s.seam_a);
     $('seamB').src = fileUrl(s.seam_b);
     setRange('expStart', s.start); setRange('expEnd', s.start + s.period);
-    $('expName').value = run.replace(/-\d+$/, '') + '-loop';
+    $('expName').value = run.replace(/-\\d+$/, '') + '-loop';
   } catch (e) {
     $('loopSuggest').innerHTML = `<span class="err">${esc(e.message)}</span>`;
   }
@@ -1977,6 +2124,62 @@ async function setupTick() {
     loadRuns();
   }
 }
+function fmtSetupBytes(value) {
+  if (!value) return '';
+  const units = ['Б', 'КБ', 'МБ', 'ГБ'];
+  let n = Number(value), unit = 0;
+  while (n >= 1000 && unit < units.length - 1) { n /= 1000; unit++; }
+  return `${n >= 100 || unit === 0 ? Math.round(n) : n.toFixed(1)} ${units[unit]}`;
+}
+function setupFriendlyName(item) {
+  const models = {
+    'hunyuanvideo1.5_480p_i2v_step_distilled_fp8_scaled.safetensors': 'Модель движения HunyuanVideo 1.5',
+    'qwen_2.5_vl_7b_fp8_scaled.safetensors': 'Текстовый энкодер Qwen 2.5 VL',
+    'byt5_small_glyphxl_fp16.safetensors': 'Текстовый энкодер ByT5',
+    'sigclip_vision_patch14_384.safetensors': 'CLIP Vision',
+    'hunyuanvideo15_vae_fp16.safetensors': 'VAE HunyuanVideo 1.5',
+  };
+  return models[item.file] || item.name || item.file || 'Компонент';
+}
+function renderSetupDownloads(st) {
+  const downloads = Object.values((st && st.downloads) || {});
+  if (!downloads.length && !(st && st.running)) return '';
+  const rank = {downloading:0, verifying:1, queued:2, error:3, done:4};
+  downloads.sort((a, b) => (rank[a.status] ?? 2) - (rank[b.status] ?? 2));
+  const unfinished = downloads.filter(item => item.status !== 'done');
+  const completed = downloads.filter(item => item.status === 'done');
+  const visible = unfinished.concat(completed.slice(-3).reverse());
+  const known = downloads.filter(item => Number(item.total) > 0);
+  const total = known.reduce((sum, item) => sum + Number(item.total || 0), 0);
+  const current = known.reduce((sum, item) => sum + Math.min(Number(item.current || 0), Number(item.total || 0)), 0);
+  const overall = total ? Math.max(0, Math.min(100, Math.round(current / total * 100))) : null;
+  const summary = overall === null
+    ? `${completed.length} готово · ${unfinished.length} в работе`
+    : `${overall}% · ${fmtSetupBytes(current)} из ${fmtSetupBytes(total)}`;
+  const items = visible.map(item => {
+    const pct = Number(item.total) > 0 ? Math.max(0, Math.min(100, Number(item.percent || 0))) : null;
+    const active = item.status === 'downloading' || item.status === 'verifying';
+    const labels = {queued:'В очереди', downloading:pct === null ? 'Загрузка…' : `${Math.round(pct)}%`,
+      verifying:'Проверка SHA-256', done:'Готово', error:'Ошибка'};
+    const icon = item.status === 'done' ? '✓' : item.status === 'error' ? '!' : active ? '↓' : '·';
+    const amount = item.status === 'downloading' && pct !== null
+      ? `${fmtSetupBytes(item.current)} из ${fmtSetupBytes(item.total)}` : labels[item.status] || '';
+    return `<div class="setup-item ${active ? 'active' : ''} ${item.status || 'queued'} ${pct === null && active ? 'indeterminate' : ''}">
+      <div class="setup-item-top"><span class="setup-item-icon">${icon}</span>
+        <span class="setup-item-name">${esc(setupFriendlyName(item))}</span>
+        <span class="setup-item-state">${esc(amount)}</span></div>
+      <div class="setup-item-track"><span class="setup-item-fill" style="width:${pct === null ? 38 : pct}%"></span></div>
+      ${item.file && item.file !== item.name ? `<div class="setup-item-file">${esc(item.file)}</div>` : ''}
+    </div>`;
+  }).join('');
+  const hidden = Math.max(0, completed.length - Math.min(completed.length, 3));
+  return `<div class="setup-progress">
+    <div class="setup-progress-head"><span class="setup-progress-title">Загрузка компонентов</span>
+      <span class="setup-progress-summary">${summary}</span></div>
+    <div class="setup-overall ${overall === null && st && st.running ? 'indeterminate' : ''}"><span style="width:${overall === null ? 38 : overall}%"></span></div>
+    <div class="setup-items">${items}${hidden ? `<div class="note">Ещё ${hidden} уже загружено</div>` : ''}</div>
+  </div>`;
+}
 function renderSetup(r, st) {
   const chipOk = '<span class="chip">✓</span>';
   const chipNo = '<span class="chip one">✗</span>';
@@ -1987,22 +2190,25 @@ function renderSetup(r, st) {
   const modelsCell = !missingModels.length ? chipOk
     : (st && st.steps.models === 'run') ? chipRun
     : `<span class="chip one">${missingModels.length} из 5 отсутствуют</span>`;
+  const depsRunning = stStep('torch') === 'run' || stStep('deps') === 'run';
+  const depsState = depsRunning ? chipRun : ((r.deps && r.kitchen) ? chipOk : chipNo);
   const rows = [
     ['Python-окружение (.venv)', chipOk],
     ['Git', r.git ? chipOk : '<span class="chip one">не найден — установите с git-scm.com</span>'],
     ['ComfyUI (runtime/)', rowState('clone', r.comfy_dir)],
-    ['Зависимости Python (PyTorch и др.)', rowState('deps', r.deps && r.kitchen)],
+    ['Зависимости Python (PyTorch и др.)', depsState],
     ['Узел зацикливания', r.custom_node ? chipOk : chipNo],
     ['Модели (21,5 ГБ)', modelsCell],
     ['Сервер ComfyUI', rowState('server', r.server_up)],
   ].map(x => `<tr><td style="padding:5px 0">${x[0]}</td><td style="text-align:right">${x[1]}</td></tr>`).join('');
   let body = `<table style="width:100%;border-collapse:collapse;font-size:13.5px">${rows}</table>`;
+  body += renderSetupDownloads(st);
   const allOk = r.all_models_ok && r.comfy_dir && r.server_up && r.deps && r.kitchen && r.custom_node;
   if (!allOk) {
     body += `<div class="mrow"><span class="note">${st && st.step ? esc(st.step) : 'Недостающее установится автоматически; можно свернуть окно — установка продолжится.'}</span>
       <button class="btn-primary" id="setupRun" ${st && st.running ? 'disabled' : ''}>${st && st.running ? 'Установка…' : (st && st.error ? 'Повторить' : 'Установить всё недостающее')}</button></div>`;
   }
-  if (st && st.running) body += `<pre style="max-height:150px;overflow:auto;background:#0d1117;border:1px solid var(--border);border-radius:8px;padding:10px;font-size:12px;white-space:pre-wrap">${esc((st.lines || []).slice(-10).join('\\n'))}</pre>`;
+  if (st && st.running) body += `<details class="setup-log"><summary>Технический журнал</summary><pre>${esc((st.lines || []).slice(-14).join('\\n'))}</pre></details>`;
   if (st && st.error) body += `<div class="qstat"><span class="err" style="white-space:pre-wrap">${esc(st.error)}</span></div>`;
   $('setupBody').innerHTML = body;
   const btn = document.getElementById('setupRun');
