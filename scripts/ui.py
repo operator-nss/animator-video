@@ -821,11 +821,16 @@ async def handle_upload(request):
         data.extend(chunk)
         if len(data) > 64 << 20:
             raise web.HTTPRequestEntityTooLarge(64 << 20, len(data))
+    (ROOT/'inputs').mkdir(parents=True, exist_ok=True)
     dest = ROOT/'inputs'/name
     dest.write_bytes(bytes(data))
     from PIL import Image
-    with Image.open(dest) as img:
-        width, height = img.size
+    try:
+        with Image.open(dest) as img:
+            width, height = img.size
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise web.HTTPBadRequest(text='Файл не распознан как PNG (повреждён или переименован из другого формата)')
     return web.json_response({'name': name, 'width': width, 'height': height})
 
 async def handle_generate(request):
@@ -1026,6 +1031,7 @@ async def handle_file(request):
     return web.FileResponse(target, headers=headers)
 
 async def on_startup(app):
+    (ROOT/'inputs').mkdir(parents=True, exist_ok=True)
     await asyncio.sleep(0.5)
     webbrowser.open(f'http://127.0.0.1:{PORT}')
 
