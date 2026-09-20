@@ -1017,6 +1017,8 @@ img.wide { width:420px; border-radius:6px;
 .mbox { background:var(--panel); border:1px solid var(--border); border-radius:14px;
   padding:18px; max-width:560px; width:min(92vw,560px); box-shadow:var(--shadow); }
 .mbox h3 { margin:0 0 10px; font-size:16px; }
+.mbox table { table-layout:fixed; }
+.mbox td { overflow-wrap:anywhere; }
 .mbox video { width:100%; border-radius:10px; background:#000; }
 .mrow { display:flex; gap:10px; justify-content:space-between; align-items:center; margin-top:12px; }
 .mclose { position:sticky; float:right; background:none; color:var(--muted); font-size:18px; }
