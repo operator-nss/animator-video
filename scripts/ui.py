@@ -42,6 +42,21 @@ def load_config():
 def server_pin():
     return str(load_config().get('pin') or '')
 
+def ensure_pin():
+    if not server_pin():
+        cfg = load_config()
+        import secrets as _secrets
+        cfg['pin'] = str(_secrets.randbelow(9000) + 1000)
+        CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False), encoding='utf-8')
+    return server_pin()
+
+def rotate_pin():
+    cfg = load_config()
+    import secrets as _secrets
+    cfg['pin'] = str(_secrets.randbelow(9000) + 1000)
+    CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False), encoding='utf-8')
+    return cfg['pin']
+
 def pin_token():
     pin = server_pin()
     if not pin:
@@ -52,7 +67,7 @@ def pin_token():
 async def auth_middleware(request, handler):
     if not server_pin():
         return await handler(request)
-    open_paths = ('/', '/api/auth', '/api/server-info')
+    open_paths = ('/', '/api/auth', '/api/server-info', '/api/pin/rotate')
     if request.path in open_paths or request.path.startswith('/favicon'):
         return await handler(request)
     token = request.headers.get('X-Auth', '')
@@ -596,6 +611,7 @@ def is_local(request):
 
 async def handle_server_info(request):
     info = {'name': socket.gethostname(), 'pin': bool(server_pin()),
+            'pin_value': server_pin() if is_local(request) else None,
             'remote_client': not is_local(request),
             'comfy': False, 'gpu': None, 'vram_total_gb': None, 'vram_free_gb': None,
             'models_ok': all((ROOT/'runtime/ComfyUI/models'/f/n).is_file() for f, n in MODELS),
@@ -634,6 +650,11 @@ async def handle_run_zip(request):
         if os.path.exists(tmp):
             os.remove(tmp)
         raise
+
+async def handle_pin_rotate(request):
+    if not is_local(request):
+        raise web.HTTPBadRequest(text='PIN можно обновить только с этого компьютера')
+    return web.json_response({'pin': rotate_pin()})
 
 async def handle_index(request):
     return web.Response(text=PAGE, content_type='text/html', charset='utf-8',
@@ -2155,13 +2176,22 @@ $('btnHelp').onclick = () => $('helpModal').classList.remove('hidden');
 $('btnSettings').onclick = async () => {
   $('settingsModal').classList.remove('hidden');
   $('settingsBody').textContent = 'Проверяю ComfyUI…';
+  const si = await fetch('/api/server-info').then(r => r.ok ? r.json() : {}).catch(() => ({}));
   const st = await api('/api/comfy-status').catch(() => ({ ok: false }));
   const comfy = st.ok ? '✓ запущен (v' + esc(st.version) + ')' : '✗ не запущен — выполните start-comfyui.ps1';
   $('settingsBody').innerHTML =
     'ComfyUI: ' + comfy + '<br>' +
     'UI: start-ui.ps1 · http://127.0.0.1:8788<br>' +
     'Персонажи: inputs\\ · Результаты: outputs\\<br>' +
-    'Пресеты: workflows\\prompts\\*.txt (свой пресет = новый txt-файл)';
+    'Пресеты: workflows\\prompts\\*.txt (свой пресет = новый txt-файл)' +
+    (si.pin_value ? '<br><br>PIN для подключения с других устройств: <b style="font-size:20px;letter-spacing:3px">' + esc(si.pin_value) + '</b> ' +
+      '<button class="btn-ghost" id="pinRotate" style="padding:5px 10px">🔄 Обновить</button>' +
+      '<div class="note" style="margin-top:6px">PIN виден только с этого компьютера. После обновления подключённые устройства спросят новый PIN.</div>' : '');
+  const rot = document.getElementById('pinRotate');
+  if (rot) rot.onclick = async () => {
+    try { await api('/api/pin/rotate', {method:'POST'}); $('btnSettings').click(); $('btnSettings').click(); }
+    catch (e) { alert(e.message); }
+  };
 };
 
 async function selectRun(run, presetHint) {
@@ -2384,6 +2414,7 @@ def main():
     app.router.add_get('/', handle_index)
     app.router.add_post('/api/auth', handle_auth)
     app.router.add_get('/api/server-info', handle_server_info)
+    app.router.add_post('/api/pin/rotate', handle_pin_rotate)
     app.router.add_get('/api/run-zip', handle_run_zip)
     app.router.add_get('/api/readiness', handle_readiness)
     app.router.add_post('/api/setup/run', handle_setup_run)
@@ -2412,6 +2443,7 @@ def main():
     app.middlewares.append(auth_middleware)
     print(f'UI: http://127.0.0.1:{PORT}', flush=True)
     print(f'UI: http://127.0.0.1:{PORT} (LAN: http://{socket.gethostbyname(socket.gethostname())}:{PORT})', flush=True)
+    print(f'PIN для подключения из сети: {ensure_pin()}', flush=True)
     web.run_app(app, host='0.0.0.0', port=PORT, print=None)
 
 if __name__ == '__main__':
