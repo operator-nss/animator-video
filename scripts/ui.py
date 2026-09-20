@@ -82,7 +82,7 @@ async def auth_middleware(request, handler):
     if request.path in open_paths or request.path.startswith('/favicon'):
         return await handler(request)
     expected = pin_token()
-    provided = (request.headers.get('X-Auth', ''), request.cookies.get('animator_auth', ''))
+    provided = (request.headers.get('X-Auth', ''), request.cookies.get('animator_auth', ''), request.query.get('auth', ''))
     if expected not in provided:
         return web.json_response({'error': 'unauthorized'}, status=401)
     return await handler(request)
@@ -1687,7 +1687,7 @@ function askPin() {
   });
 }
 function esc(s) { const d = document.createElement('div'); d.textContent = s ?? ''; return d.innerHTML; }
-function fileUrl(rel) { return BASE + '/files?p=' + encodeURIComponent(rel); }
+function fileUrl(rel) { return BASE + '/files?p=' + encodeURIComponent(rel) + (authToken ? '&auth=' + authToken : ''); }
 let REMOTE = false;
 function runNameOf(path) {
   const BS = String.fromCharCode(92);
@@ -2604,7 +2604,7 @@ function initModeChooser() {
 initModeChooser()
   .then(() => initServerBadge())
   .then(async () => {
-    const si = await fetch(BASE + '/api/server-info').then(r => r.ok ? r.json() : null).catch(() => null);
+    const si = await fetch(BASE + '/api/server-info', {headers: authToken ? {'X-Auth': authToken} : {}}).then(r => r.ok ? r.json() : null).catch(() => null);
     if (si && si.pin && !si.pin_ok) {
       await new Promise(res => {
         askPin();
@@ -2650,8 +2650,8 @@ def main():
     app.router.add_post('/api/open', handle_open)
     app.router.add_get('/files', handle_file)
     app.on_startup.append(on_startup)
-    app.middlewares.append(auth_middleware)
     app.middlewares.append(cors_middleware)
+    app.middlewares.append(auth_middleware)
     print(f'UI: http://127.0.0.1:{PORT}', flush=True)
     print(f'UI: http://127.0.0.1:{PORT} (LAN: http://{socket.gethostbyname(socket.gethostname())}:{PORT})', flush=True)
     print(f'PIN для подключения из сети: {ensure_pin()}', flush=True)
