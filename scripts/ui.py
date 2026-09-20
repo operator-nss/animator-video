@@ -1348,15 +1348,17 @@ img.wide { width:420px; border-radius:6px;
 .mbox h3 { margin:0 0 10px; font-size:16px; }
 .modegrid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
 @media (max-width:560px) { .modegrid { grid-template-columns:1fr; } }
-.modecard { display:flex; flex-direction:column; gap:8px; text-align:left; padding:18px 16px;
+.modecard { display:flex; flex-direction:column; gap:10px; text-align:left; padding:24px 22px;
   background:var(--panel2); border:2px solid var(--border); border-radius:14px; cursor:pointer;
   color:var(--text); font:inherit; }
 .modecard:hover { border-color:var(--accent); }
 .modecard.remote { cursor:default; }
-.mc-ic { font-size:30px; }
-.mc-t { font-size:17px; font-weight:650; }
-.mc-d { font-size:13px; color:var(--muted); }
-.moderow { display:flex; gap:8px; margin-top:6px; }
+.mc-ic { font-size:36px; }
+.mc-t { font-size:19px; font-weight:650; }
+.mc-d { font-size:14px; color:var(--muted); }
+.moderow { display:flex; gap:8px; margin-top:8px; }
+.moderow input { font-size:15px; padding:10px 12px; }
+.moderow .btn-primary { padding:10px 18px; }
 .scanrow { display:flex; align-items:center; gap:10px; width:100%; text-align:left; padding:9px 10px;
   background:var(--panel); border:1px solid var(--border); border-radius:10px; margin-top:6px;
   color:var(--text); font:inherit; cursor:pointer; }
@@ -1553,8 +1555,8 @@ img.wide { width:420px; border-radius:6px;
 </div>
 
 <div class="modal hidden" id="modeModal" style="z-index:250">
-  <div class="mbox" style="max-width:520px;width:92vw">
-    <h3>Где генерировать анимации?</h3>
+  <div class="mbox" style="max-width:800px;width:94vw">
+    <h3 style="font-size:19px;margin-bottom:14px">Где генерировать анимации?</h3>
     <div class="modegrid">
       <button class="modecard" id="modeLocal">
         <span class="mc-ic">🖥</span>
