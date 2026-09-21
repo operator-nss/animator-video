@@ -1833,6 +1833,9 @@ img.wide { width:420px; border-radius:6px;
 .pnum { display:inline-flex; align-items:center; justify-content:center; min-width:22px; height:22px;
   padding:0 6px; background:#16233c; border:1px solid var(--border); border-radius:7px;
   color:#0EA5E9; font-size:12px; font-weight:650; }
+.psec.off { opacity:.5; }
+.psec.off textarea, .psec.off .pnamein { filter:grayscale(.6); }
+.pon { width:16px; height:16px; margin:0; accent-color:#0EA5E9; cursor:pointer; flex:none; }
 .pnamein { flex:1; min-width:0; background:transparent; border:1px solid transparent; border-radius:7px;
   color:var(--text); font:inherit; font-size:13.5px; font-weight:600; padding:4px 8px; }
 .pnamein::placeholder { color:var(--muted); font-weight:400; }
@@ -2147,7 +2150,7 @@ img.wide { width:420px; border-radius:6px;
     <ul>
       <li>Перетащите PNG персонажа с прозрачным фоном (или выберите из inputs).</li>
       <li>Выберите пресет анимации, при желании — seed, и нажмите «Добавить в очередь».</li>
-      <li>«Промпты» (для «Своего описания»): каждому промпту можно дать название — например, «выпад мечом»; оно видно в очереди и на карточке прогона.</li>
+      <li>«Промпты» (для «Своего описания»): каждому промпту можно дать название — например, «выпад мечом»; оно видно в очереди и на карточке прогона. Чекбокс слева от номера включает промпт в генерацию — снятый остаётся в списке (потускнеет), но видео по нему не делается; кнопка показывает «Промпты · 2/5».</li>
       <li>Генерация занимает 1–2 минуты; прогресс виден в очереди.</li>
       <li>В результатах: наведите мышь на карточку — видео заиграет прямо в ней (убрали мышь — остановилось); клик открывает большой плеер, ↻ — повторить с теми же настройками.</li>
       <li>♥ в правом верхнем углу карточки — избранное: повторный клик убирает отметку; «⬇ Избранное (N) · ZIP» в шапке результатов скачивает все отмеченные прогоны одним архивом.</li>
@@ -2760,19 +2763,23 @@ function presetChip(p, cls) {
 }
 
 // — несколько промптов: кнопка вместо поля + боковая панель —
-// каждый промпт — {name, text}; name необязательный, чтобы понимать, что где
+// каждый промпт — {name, text, on}; name необязательный, on=false исключает из генерации
 let prompts = [];
 try { prompts = JSON.parse(localStorage.getItem('prompts') || '[]'); } catch (e) {}
 if (!Array.isArray(prompts)) prompts = [];
 prompts = prompts.map(p => typeof p === 'string'
-  ? { name: '', text: p }
-  : { name: String((p && p.name) || '').slice(0, 60), text: String((p && p.text) || '') });
+  ? { name: '', text: p, on: true }
+  : { name: String((p && p.name) || '').slice(0, 60), text: String((p && p.text) || ''), on: !p || p.on !== false });
 const PROMPT_PH = 'Опишите движение на английском, например: The character slowly draws a sword, swings it twice, then returns to a ready stance…';
 const PROMPT_NAME_PH = 'Название — например, «выпад мечом» (для себя)';
 
 function renderPromptBtn() {
-  const n = prompts.filter(p => (p.text || '').trim()).length;
-  $('btnPrompts').textContent = n ? 'Промпты · ' + n : 'Промпты';
+  const withText = prompts.filter(p => (p.text || '').trim());
+  const on = withText.filter(p => p.on !== false).length;
+  $('btnPrompts').textContent = !on && !withText.length ? 'Промпты'
+    : on === withText.length ? 'Промпты · ' + on
+    : 'Промпты · ' + on + '/' + withText.length;
+  $('btnPrompts').title = on === withText.length ? '' : 'Отключённые чекбоксами промпты не попадут в генерацию';
 }
 function renumberPromptSections() {
   [...$('promptSections').children].forEach((s, i) => { s.querySelector('.pnum').textContent = i + 1; });
@@ -2780,12 +2787,16 @@ function renumberPromptSections() {
 function promptSection(item) {
   item = item || {};
   const sec = document.createElement('div');
-  sec.className = 'psec';
+  sec.className = 'psec' + (item.on === false ? ' off' : '');
   const head = document.createElement('div');
   head.className = 'psec-head';
-  head.innerHTML = '<span class="pnum"></span>' +
+  head.innerHTML = '<input type="checkbox" class="pon" checked title="Включить промпт в генерацию (сняли — останется в списке, но видео по нему не сделается)">' +
+                   '<span class="pnum"></span>' +
                    '<input type="text" class="pnamein" maxlength="60" placeholder="' + PROMPT_NAME_PH + '">' +
                    '<button type="button" class="pdel" title="Удалить промпт">×</button>';
+  const onBox = head.querySelector('.pon');
+  onBox.checked = item.on !== false;
+  onBox.onchange = () => sec.classList.toggle('off', !onBox.checked);
   head.querySelector('.pnamein').value = item.name || '';
   head.querySelector('.pdel').onclick = () => {
     sec.remove();
@@ -2802,7 +2813,8 @@ function promptSection(item) {
 function promptItems() {
   return [...$('promptSections').children].map(s => ({
     name: (s.querySelector('.pnamein').value || '').trim().slice(0, 60),
-    text: (s.querySelector('textarea').value || '').trim()
+    text: (s.querySelector('textarea').value || '').trim(),
+    on: s.querySelector('.pon').checked
   })).filter(p => p.text);
 }
 function openPromptPanel() {
@@ -3130,8 +3142,11 @@ $('go').onclick = async () => {
   $('go').disabled = true;
   const outdir = $('outDir').value.trim() || 'outputs';
   localStorage.setItem('outDir', outdir);
-  const customPrompts = preset === 'custom' ? prompts.filter(p => (p.text || '').trim()) : [];
-  if (preset === 'custom' && !customPrompts.length) { alert('Нажмите «Промпты» и добавьте хотя бы один промпт'); $('go').disabled = false; return; }
+  const customPrompts = preset === 'custom' ? prompts.filter(p => p.on !== false && (p.text || '').trim()) : [];
+  if (preset === 'custom' && !customPrompts.length) {
+    alert(prompts.length ? 'Все промпты отключены — включите хотя бы один чекбоксом в панели «Промпты»' : 'Нажмите «Промпты» и добавьте хотя бы один промпт');
+    $('go').disabled = false; return;
+  }
   const repeats = Math.min(10, Math.max(1, Math.round(+$('repeatCnt').value || 1)));
   $('repeatCnt').value = repeats;
   localStorage.setItem('repeatCnt', repeats);
