@@ -1725,7 +1725,7 @@ img.wide { width:420px; border-radius:6px;
     <div class="form-row">
       <div class="slider">
         <div class="srow"><span class="sname">длительность</span><span class="sval" id="lengthVal">4 с</span></div>
-        <input type="range" id="lengthSel" min="1" max="5" step="0.5" value="4">
+        <input type="range" id="lengthSel" min="0.5" max="5" step="0.5" value="4">
       </div>
       <div class="slider" style="min-width:150px">
         <div class="srow"><span class="sname">цвет фона</span></div>
@@ -1768,7 +1768,7 @@ img.wide { width:420px; border-radius:6px;
       <label class="chkrow" id="sdRow" title="ПК выключится, когда все задачи очереди завершатся; до самого выключения можно передумать">
         <input type="checkbox" id="sdChk"> ⏻ выключить ПК после очереди</label>
     </div>
-    <div class="caption">Задача будет поставлена в очередь; ходьба/бег/стояние — циклы, атака/урон/смерть — одноразовые. Прогон создаётся в outputs и по готовности переносится в выбранную папку. Длительность — с шагом 0,5 с (1–5 с): fps готового видео подбирается автоматически (24–26), генерация всегда 24 к/с.</div>
+    <div class="caption">Задача будет поставлена в очередь; ходьба/бег/стояние — циклы, атака/урон/смерть — одноразовые. Прогон создаётся в outputs и по готовности переносится в выбранную папку. Длительность — с шагом 0,5 с (0,5–5 с): fps готового видео подбирается автоматически (24–26), генерация всегда 24 к/с.</div>
   </div>
 </section>
 
