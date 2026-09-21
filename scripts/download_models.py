@@ -1,4 +1,5 @@
 """Download official ComfyUI weights, with resume and SHA256 verification."""
+import argparse
 import concurrent.futures
 import hashlib
 import json
@@ -13,6 +14,13 @@ FILES = {
     "diffusion_models": "hunyuanvideo1.5_480p_i2v_step_distilled_fp8_scaled.safetensors",
     "text_encoders": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
     "vae": "hunyuanvideo15_vae_fp16.safetensors",
+}
+WAN_REPO = "Comfy-Org/Wan_2.2_ComfyUI_Repackaged"
+WAN_FILES = {
+    "diffusion_models": ["wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+                         "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors"],
+    "text_encoders": ["umt5_xxl_fp8_e4m3fn_scaled.safetensors"],
+    "vae": ["wan_2.1_vae.safetensors"],
 }
 
 def download(folder, name, repo=REPO, prefix="split_files/"):
@@ -41,9 +49,16 @@ def download(folder, name, repo=REPO, prefix="split_files/"):
     print(f"Verified {name}", flush=True)
 
 if __name__ == '__main__':
-    jobs = [(folder, name) for folder, name in FILES.items()]
-    jobs.append(('text_encoders', 'byt5_small_glyphxl_fp16.safetensors'))
-    jobs.append(('clip_vision', 'sigclip_vision_patch14_384.safetensors', 'Comfy-Org/sigclip_vision_384', ''))
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--engine', choices=['hunyuan', 'wan'], default='hunyuan',
+                        help="Which model set to fetch (wan = Wan 2.2 14B FLF2V, ~36 GB)")
+    engine = parser.parse_args().engine
+    if engine == 'wan':
+        jobs = [(folder, name, WAN_REPO) for folder, names in WAN_FILES.items() for name in names]
+    else:
+        jobs = [(folder, name, REPO) for folder, name in FILES.items()]
+        jobs.append(('text_encoders', 'byt5_small_glyphxl_fp16.safetensors', REPO))
+        jobs.append(('clip_vision', 'sigclip_vision_patch14_384.safetensors', 'Comfy-Org/sigclip_vision_384', ''))
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         for result in pool.map(lambda args: download(*args), jobs):
             pass

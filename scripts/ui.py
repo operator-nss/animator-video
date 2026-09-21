@@ -94,6 +94,10 @@ NODE_NAMES = {
     '4': 'Загрузка CLIP Vision', '5': 'Загрузка изображения', '9': 'Подготовка латента',
     '11': 'Сэмплирование (самое долгое)', '12': 'VAE-декодирование',
     '13': 'Сохранение кадров', '15': 'Кодирование mp4',
+    # Wan 2.2: 36/37 — два эксперта UNet, 40/41 — их половины шагов сэмплирования
+    '31': 'Загрузка текстового энкодера', '34': 'Загрузка VAE', '35': 'Подготовка латента',
+    '40': 'Сэмплирование high-noise', '41': 'Сэмплирование low-noise', '42': 'VAE-декодирование',
+    '43': 'Сохранение кадров', '45': 'Кодирование mp4',
 }
 JOBS = {}
 COMFY_PROCESS = None
@@ -106,6 +110,13 @@ MODELS = [
     ('clip_vision', 'sigclip_vision_patch14_384.safetensors'),
     ('vae', 'hunyuanvideo15_vae_fp16.safetensors'),
 ]
+WAN_MODELS = [
+    ('diffusion_models', 'wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors'),
+    ('diffusion_models', 'wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors'),
+    ('text_encoders', 'umt5_xxl_fp8_e4m3fn_scaled.safetensors'),
+    ('vae', 'wan_2.1_vae.safetensors'),
+]
+WAN_DL = {'process': None, 'log': None}  # скачивание Wan-весов по кнопке из интерфейса
 SETUP = {'running': False, 'done': False, 'error': None, 'step': None,
          'steps': {}, 'downloads': {}, 'lines': []}
 
@@ -258,6 +269,73 @@ def have_git():
 
 def models_missing():
     return [n for f, n in MODELS if not (ROOT/'runtime/ComfyUI/models'/f/n).is_file()]
+
+def wan_missing():
+    return [n for f, n in WAN_MODELS if not (ROOT/'runtime/ComfyUI/models'/f/n).is_file()]
+
+def wan_downloader_running():
+    """Видит загрузчик весов, запущенный и интерфейсом, и из терминала (защита от двух параллельных загрузок)."""
+    if WAN_DL['process'] is not None and WAN_DL['process'].poll() is None:
+        return True
+    try:
+        out = subprocess.run(
+            ['powershell.exe', '-NoProfile', '-Command',
+             "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
+             "Where-Object {$_.CommandLine -like '*download_models.py*'} | "
+             "Select-Object -ExpandProperty ProcessId"],
+            capture_output=True, text=True, timeout=15)
+        return bool(out.stdout.strip())
+    except Exception:
+        return False
+
+def wan_dl_tail():
+    try:
+        return (ROOT/'outputs/wan-download.log').read_text(encoding='utf-8', errors='replace').splitlines()[-3:]
+    except Exception:
+        return []
+
+def wan_dl_bytes():
+    """Сколько байт весов Wan уже на диске: готовые файлы + дочитанные чанки докачки."""
+    total = 0
+    for folder, name in WAN_MODELS:
+        final = ROOT/'runtime/ComfyUI/models'/folder/name
+        if final.is_file():
+            total += final.stat().st_size
+            continue
+        parts = ROOT/'runtime/ComfyUI/models'/folder/(name.replace('.safetensors', '.partial.parts'))
+        if parts.is_dir():
+            total += sum(p.stat().st_size for p in parts.iterdir() if p.is_file())
+    return total
+
+WAN_TOTAL_BYTES = 35_600_000_000  # high+low 14B fp8 + umt5 fp8 + vae, приблизительно
+
+async def handle_wan_models(request):
+    running = wan_downloader_running()
+    lines = wan_dl_tail() if running or wan_missing() else []
+    if running and not lines:
+        lines = [f'на диске {wan_dl_bytes()/1e9:.1f} из ~35.6 ГБ']
+    return web.json_response({'missing': wan_missing(), 'downloading': running, 'lines': lines})
+
+async def handle_wan_download(request):
+    if wan_downloader_running():
+        return web.json_response({'ok': True, 'already': True})
+    if not wan_missing():
+        return web.json_response({'ok': True, 'done': True})
+    (ROOT/'outputs').mkdir(parents=True, exist_ok=True)
+    log = (ROOT/'outputs/wan-download.log').open('wb')
+    WAN_DL['log'] = log
+    WAN_DL['process'] = subprocess.Popen(
+        [sys.executable, 'download_models.py', '--engine', 'wan'],
+        cwd=str(Path(__file__).parent), stdout=log, stderr=subprocess.STDOUT)
+    asyncio.get_running_loop().call_later(1, _reap_wan_dl)
+    return web.json_response({'ok': True})
+
+def _reap_wan_dl():
+    if WAN_DL['process'] is not None and WAN_DL['process'].poll() is None:
+        asyncio.get_running_loop().call_later(5, _reap_wan_dl)
+    elif WAN_DL['log'] is not None:
+        WAN_DL['log'].close()
+        WAN_DL['log'] = None
 
 def comfy_log_tail():
     try:
@@ -465,7 +543,8 @@ def registry_add(name, directory, project=None, chat=None):
         chat = old.get('chat')
     entries = [e for e in entries if Path(e['dir']).resolve() != Path(directory)]
     entries.insert(0, {'name': name, 'dir': directory, 'project': project, 'chat': chat})
-    save_registry(entries[-200:])
+    # держим первые 200 (свежие в голове): [-200:] отбрасывал бы только что вставленную запись
+    save_registry(entries[:200])
 
 def registry_lookup(directory):
     target = Path(directory).resolve()
@@ -499,6 +578,8 @@ COLOR_BY_INT = {v: k for k, v in CHROMA.items()}  # EmptyImage color int -> name
 def run_info(d):
     """Static metadata of a finished run directory for the results grid."""
     name = d.name
+    engine = 'wan' if name.endswith('-wan') else 'hunyuan'
+    name = name[:-4] if engine == 'wan' else name
     preset, seed, image, bg, fps = None, None, None, 'green', None
     for p in PRESETS:
         if f'-{p}-' in name:
@@ -512,10 +593,11 @@ def run_info(d):
     if wf.is_file():
         try:
             graph = json.loads(wf.read_text(encoding='utf-8'))
+            engine = 'wan' if graph.get('35', {}).get('class_type') == 'WanFirstLastFrameToVideo' else 'hunyuan'
             image = graph.get('5', {}).get('inputs', {}).get('image')
-            fps = graph.get('14', {}).get('inputs', {}).get('fps')
-            info['prompt'] = (graph.get('7', {}).get('inputs', {}).get('text', '') or '')[:4000]
-            end_ref = graph.get('9', {}).get('inputs', {}).get('end_image')
+            fps = (graph.get('44' if engine == 'wan' else '14', {}).get('inputs', {}) or {}).get('fps')
+            info['prompt'] = (graph.get('32' if engine == 'wan' else '7', {}).get('inputs', {}).get('text', '') or '')[:4000]
+            end_ref = graph.get('35' if engine == 'wan' else '9', {}).get('inputs', {}).get('end_image')
             if end_ref == ['21', 0]:
                 info['loop'] = True
             elif end_ref:
@@ -526,7 +608,7 @@ def run_info(d):
                     break
         except Exception:
             pass
-    return {'preset': preset, 'seed': seed, 'image': image, 'bg': bg,
+    return {'preset': preset, 'seed': seed, 'image': image, 'bg': bg, 'engine': engine,
             **({'fps': int(fps)} if fps else {}), **info}
 
 def list_runs():
@@ -910,19 +992,29 @@ async def handle_generate(request):
     end_source = ROOT/'inputs'/end_name if end_name else None
     if end_source and not end_source.is_file():
         raise web.HTTPBadRequest(text=f'inputs/{end_name} не найден')
+    engine = body.get('engine', 'hunyuan')
+    if engine not in ('hunyuan', 'wan'):
+        raise web.HTTPBadRequest(text=f'Неизвестный движок {engine}')
+    if engine == 'wan' and wan_missing():
+        missing = ', '.join(wan_missing())
+        raise web.HTTPBadRequest(text=f'Веса Wan 2.2 не скачаны ({missing}). '
+                                     'Нажмите «Скачать» рядом с выбором движка (~36 ГБ) и дождитесь окончания.')
     comfy_input = ROOT/'runtime/ComfyUI/input'/name
     shutil.copy2(source, comfy_input)
     end_input_name = None
     if end_source:
         end_input_name = end_source.name
         shutil.copy2(end_source, ROOT/'runtime/ComfyUI/input'/end_input_name)
+    # ComfyUI пишет файлы в outputs/{имя}-{seed} — run_name обязан совпадать с этим путём,
+    # поэтому никаких суффиксов движка: engine виден в workflow-api.json и в карточке задачи
     run_name = f'{source.stem}-{preset}-{seed}'
     (ROOT/'outputs'/run_name).mkdir(parents=True, exist_ok=True)
     if custom_prompt:
         prompt = custom_prompt.replace('{chroma}', CHROMA_TEXT[bg]) + ' ' + CHROMA_TAIL[bg]
     else:
         prompt = (ROOT/'workflows/prompts'/f'{preset}.txt').read_text(encoding='utf-8').replace('{chroma}', CHROMA_TEXT[bg])
-    graph = build_workflow(comfy_input.name, prompt, seed, f'{source.stem}-{preset}', bg, length, fps, loop, end_input_name, scale)
+    graph = build_workflow(comfy_input.name, prompt, seed, f'{source.stem}-{preset}',
+                           bg, length, fps, loop, end_input_name, scale, engine)
     (ROOT/'outputs'/run_name/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')
     client_id = uuid.uuid4().hex
     if not await ensure_comfy():
@@ -940,7 +1032,7 @@ async def handle_generate(request):
                      'run': run_name, 'mp4': None, 'suggestion': None, 'queue_pos': None,
                      'image': source.name, 'seed': seed, 'preset': preset, 'outdir': str(outdir),
                      'length': length, 'fps': fps, 'loop': loop, 'end': end_input_name, 'scale': scale,
-                     'project': project, 'chat': chat,
+                     'engine': engine, 'project': project, 'chat': chat,
                      'thumb': f'inputs/{source.name}', 'prompt_id': submitted['prompt_id'],
                      'started': time.time(), 'finished': None, 'cancelling': False}
     asyncio.create_task(track_job(job_id, submitted['prompt_id'], run_name, client_id))
@@ -1647,6 +1739,16 @@ img.wide { width:420px; border-radius:6px;
         <span style="display:flex;align-items:center;gap:6px;color:var(--text);font-size:13px">
           <input type="checkbox" id="loopChk" style="min-width:auto"> 🔁 зациклить
         </span></label>
+    </div>
+    <div class="form-row">
+      <div class="slider" style="min-width:150px">
+        <div class="srow"><span class="sname">движок видео</span></div>
+        <div class="seg" id="engineSeg">
+          <button type="button" data-engine="hunyuan" class="active" title="HunyuanVideo 1.5 — дистиллированная, быстрая (~60 с на RTX 5080)">⚡ Hunyuan 1.5</button>
+          <button type="button" data-engine="wan" title="Wan 2.2 14B — нативная анимация «первый → последний кадр», точнее границы, но медленнее и ~36 ГБ весов">🎯 Wan 2.2</button>
+        </div>
+      </div>
+      <div class="note hidden" id="wanNote" style="flex:1;min-width:240px;font-size:12px;line-height:1.45;align-self:center;margin:0"></div>
     </div>
     <div class="form-row">
       <label class="field">Seed
@@ -2428,6 +2530,49 @@ function updLen() {
 }
 $('lengthSel').addEventListener('input', updLen);
 updLen();
+let engine = localStorage.getItem('engine') === 'wan' ? 'wan' : 'hunyuan';
+let wanState = null;
+function syncEngine() {
+  $('engineSeg').querySelectorAll('button').forEach(b =>
+    b.classList.toggle('active', b.dataset.engine === engine));
+}
+async function pollWan() {
+  if (engine !== 'wan') return;
+  try { wanState = await api('/api/wan-models'); } catch (e) { return; }
+  renderWan();
+}
+function renderWan() {
+  const note = $('wanNote');
+  if (engine !== 'wan') { note.classList.add('hidden'); return; }
+  note.classList.remove('hidden');
+  if (!wanState) { note.textContent = 'проверяю веса Wan…'; return; }
+  if (!wanState.missing.length && !wanState.downloading) {
+    note.textContent = '✓ веса Wan 2.2 на месте — генерация как обычно, только дольше';
+    return;
+  }
+  if (wanState.downloading) {
+    const last = wanState.lines && wanState.lines.length ? esc(wanState.lines[wanState.lines.length - 1]) : 'старт…';
+    note.innerHTML = '<span class="spin"></span>качаю веса Wan (~36 ГБ): ' + last;
+    return;
+  }
+  note.innerHTML = 'веса Wan не скачаны (' + wanState.missing.length + ' файла, ~36 ГБ). ' +
+                   '<button class="btn-outlined" id="wanDl" style="padding:2px 10px;font-size:12px">⬇ Скачать</button>';
+  const b = $('wanDl');
+  if (b) b.onclick = async () => {
+    b.disabled = true;
+    try { await api('/api/wan-download', { method: 'POST' }); } catch (e) { alert(e.message); }
+    pollWan();
+  };
+}
+$('engineSeg').querySelectorAll('button').forEach(b => b.onclick = () => {
+  engine = b.dataset.engine;
+  localStorage.setItem('engine', engine);
+  syncEngine(); renderWan();
+  if (engine === 'wan') pollWan();
+});
+syncEngine();
+setInterval(pollWan, 5000);
+pollWan();
 bindRange($('expStart'), $('expStartVal'), v => 'от ' + v);
 bindRange($('expEnd'), $('expEndVal'), v => 'до ' + v);
 bindRange($('expStride'), $('expStrideVal'), v => 'шаг ' + v + ' · ' + (24 / v).toFixed(0) + ' fps');
@@ -2455,7 +2600,7 @@ $('go').onclick = async () => {
       body: JSON.stringify({ image: currentImage, project: curProject, chat: curChat,
                              seed: $('seedRnd').checked ? Math.floor(Math.random() * 1e8) : (+$('seed').value || 0),
                              prompt: customText || undefined,
-                             preset, bg: bgVal,
+                             preset, bg: bgVal, engine,
                              scale: +$('scaleSel').value / 100,
                              length: durFrames(), fps: durFrames() / +$('lengthSel').value,
                              loop: $('loopChk').checked, end_image: endImage || undefined, outdir }) });
@@ -2535,7 +2680,7 @@ function renderJobs() {
     return;
   }
   $('queueList').innerHTML = list.map(j => {
-    const meta = `${j.length ?? 97} кадров · ${+((j.fps ?? 24)).toFixed(2)} fps${j.loop ? ' · 🔁' : ''}${j.end ? ' · от→до' : ''}${j.scale && j.scale !== 1 ? ' · масштаб ' + Math.round(j.scale * 100) + '%' : ''} · seed: ${j.seed}`;
+    const meta = `${j.length ?? 97} кадров · ${+((j.fps ?? 24)).toFixed(2)} fps${j.engine === 'wan' ? ' · Wan 2.2' : ''}${j.loop ? ' · 🔁' : ''}${j.end ? ' · от→до' : ''}${j.scale && j.scale !== 1 ? ' · масштаб ' + Math.round(j.scale * 100) + '%' : ''} · seed: ${j.seed}`;
     const pct = j.progress && j.progress[1] ? Math.round(j.progress[0] / j.progress[1] * 100) : null;
     const elapsed = (Date.now() / 1000 - j.started);
     let stat, bar = '';
@@ -2582,7 +2727,7 @@ async function rerun(runName) {
   try {
     await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ image: r.image, seed: r.seed ?? 0, preset: r.preset || 'walk',
-                             bg: r.bg || 'green', outdir: r.dir || 'outputs',
+                             bg: r.bg || 'green', outdir: r.dir || 'outputs', engine: r.engine || 'hunyuan',
                              project: r.project || curProject, chat: r.chat || curChat,
                              prompt: r.preset === 'custom' ? r.prompt : undefined,
                              length: r.frames || 97, fps: r.fps ?? 24, loop: !!r.loop, end_image: r.end || undefined }) });
@@ -2944,6 +3089,8 @@ def main():
     app.router.add_get('/api/presets', handle_presets)
     app.router.add_post('/api/upload', handle_upload)
     app.router.add_post('/api/generate', handle_generate)
+    app.router.add_get('/api/wan-models', handle_wan_models)
+    app.router.add_post('/api/wan-download', handle_wan_download)
     app.router.add_get('/api/jobs', handle_jobs)
     app.router.add_post('/api/cancel', handle_cancel)
     app.router.add_post('/api/clear', handle_clear)
