@@ -1167,8 +1167,10 @@ async def handle_chat_clear(request):
     project, chat = body.get('project'), body.get('chat')
     if not project or not chat:
         raise web.HTTPBadRequest(text='Нужны project и chat')
+    keep_fav = bool(body.get('keep_fav'))
     names = [e['name'] for e in load_registry()
-             if e.get('project') == project and e.get('chat') == chat]
+             if e.get('project') == project and e.get('chat') == chat
+             and not (keep_fav and e.get('fav'))]
     deleted, skipped = delete_runs(names)
     return web.json_response({'ok': True, 'deleted': deleted, 'skipped': skipped})
 
@@ -1411,8 +1413,9 @@ body { font-family: Inter, 'SF Pro Display', 'SF Pro Text', 'Segoe UI', system-u
 .chathead .dot { width:9px; height:9px; border-radius:50%; background:var(--ok); }
 .chathead .hbtn { background:none; border:none; font-size:12px; cursor:pointer; opacity:.75; padding:2px 4px; }
 .chathead .hbtn:hover { opacity:1; }
-.chathead .chdel { margin-left:auto; background:none; border:none; color:var(--muted); font-size:13px;
+.chathead .chdel { background:none; border:none; color:var(--muted); font-size:13px;
   padding:3px 7px; border-radius:6px; cursor:pointer; }
+.chathead .chdel:first-of-type { margin-left:auto; }
 .chathead .chdel:hover { color:#ff8b8f; background:rgba(229,72,77,.14); }
 .chatrow { display:flex; gap:12px; flex-wrap:wrap; padding-bottom:8px; }
 .chatrow .rcard { width:225px; flex:none; }
@@ -1601,7 +1604,7 @@ select option { background-color:#1a2230; color:#f0f4f8; }
 .rcard { background:var(--panel); border:1px solid var(--border); border-radius:12px; overflow:hidden; }
 .rthumb { position:relative; aspect-ratio:1; background:repeating-conic-gradient(#1c2536 0 25%, #141b28 0 50%) 0 0/20px 20px; }
 .rthumb img { width:100%; height:100%; object-fit:contain; }
-.badge { position:absolute; right:8px; bottom:8px; background:rgba(13,17,23,.85); color:var(--text);
+.badge { position:absolute; right:8px; bottom:8px; z-index:2; background:rgba(13,17,23,.85); color:var(--text);
   font-size:11.5px; padding:2px 7px; border-radius:6px; }
 .favbtn { position:absolute; top:8px; right:8px; z-index:3; width:30px; height:30px; border-radius:50%;
   background:rgba(13,17,23,.78); border:1px solid rgba(148,163,184,.25); color:#94a3b8;
@@ -1613,10 +1616,8 @@ select option { background-color:#1a2230; color:#f0f4f8; }
 .favbtn.on svg { fill:currentColor; }
 .rcard[data-play] { cursor:pointer; }
 .rcard[data-play]:hover { border-color:#34507c; }
-.rcard[data-play] .rthumb::after { content:"▶"; position:absolute; inset:0; z-index:1;
-  display:flex; align-items:center; justify-content:center; font-size:30px; color:#fff;
-  background:rgba(8,12,20,.42); opacity:0; transition:opacity .15s ease; pointer-events:none; }
-.rcard[data-play]:hover .rthumb::after { opacity:1; }
+.rthumb .rvid { position:absolute; inset:0; width:100%; height:100%; object-fit:contain;
+  background:#000; z-index:1; pointer-events:none; }
 .rbody { padding:12px; }
 .rtitle-row { display:flex; justify-content:space-between; align-items:center; gap:8px; }
 .rtitle { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -1948,10 +1949,10 @@ img.wide { width:420px; border-radius:6px;
       <li>Перетащите PNG персонажа с прозрачным фоном (или выберите из inputs).</li>
       <li>Выберите пресет анимации, при желании — seed, и нажмите «Добавить в очередь».</li>
       <li>Генерация занимает 1–2 минуты; прогресс виден в очереди.</li>
-      <li>В результатах: клик по карточке — сразу посмотреть видео, ↻ — повторить с теми же настройками.</li>
+      <li>В результатах: наведите мышь на карточку — видео заиграет прямо в ней (убрали мышь — остановилось); клик открывает большой плеер, ↻ — повторить с теми же настройками.</li>
       <li>♥ в правом верхнем углу карточки — избранное: повторный клик убирает отметку.</li>
       <li>Клик по чату (слева или по заголовку в результатах) показывает генерации только этого чата; «← все чаты проекта» возвращает полный список.</li>
-      <li>🗑 в меню карточки (⋯) удаляет один прогон, 🗑 у заголовка чата — все прогоны чата сразу. Файлы удаляются с диска.</li>
+      <li>🗑 в меню карточки (⋯) удаляет один прогон, 🗑 у заголовка чата — все прогоны чата сразу, «♥🗑» рядом — все, кроме избранного. Файлы удаляются с диска.</li>
       <li>«Игровой цикл…» в меню карточки — подобрать зацикленный диапазон и экспортировать прозрачные кадры и атлас.</li>
       <li>Чекбокс «⏻ выключить ПК после очереди» — компьютер выключится, когда завершится последняя задача; внизу появляется плашка с отсчётом и кнопкой «Отменить».</li>
     </ul>
@@ -2350,10 +2351,12 @@ function renderRuns() {
     const chats = focusChat ? proj.chats.filter(c => c.id === focusChat.id) : proj.chats;
     for (const c of chats) {
       const runs = lastRuns.filter(r => r.project === proj.id && r.chat === c.id);
+      const favCnt = runs.filter(r => r.fav).length;
       html += `<div class="chatsec" data-chat="${esc(c.id)}" data-proj="${esc(proj.id)}">
         <div class="chathead" title="Открыть чат: генерация и результаты — только он">
           ${(!viewAllChats && c.id === curChat) ? '<span class="dot" title="Активный чат — генерация идёт сюда"></span>' : ''}
           <h3>${esc(c.name)}</h3><span class="cnt2">${runs.length || ''}</span>
+          ${favCnt && runs.length > favCnt ? `<button class="chdel keepfav" data-clearchat="${esc(proj.id)}|${esc(c.id)}" data-keepfav="1" data-cnt="${runs.length - favCnt}" title="Удалить все прогоны этого чата, кроме избранного (останется ${favCnt})"><span style="color:#ff4d6d">♥</span>🗑</button>` : ''}
           ${runs.length ? `<button class="chdel" data-clearchat="${esc(proj.id)}|${esc(c.id)}" data-cnt="${runs.length}" title="Удалить все прогоны этого чата">🗑</button>` : ''}
         </div>
         <div class="chatrow">${runs.map(runCard).join('') ||
@@ -2399,6 +2402,29 @@ function bindRunCards() {
   bind('[data-rerun]', b => rerun(b.dataset.rerun));
   bind('[data-folder]', b => b.dataset.folder && openFolder(b.dataset.folder));
   bind('[data-loop]', b => { const [run, p] = b.dataset.loop.split('|'); selectRun(run, p); });
+  // наведение мыши: видео играет прямо в превью карточки, уход мыши — стоп
+  $('resGrid').querySelectorAll('.rcard[data-play]').forEach(c => {
+    let vid = null, timer = null;
+    const stop = () => {
+      clearTimeout(timer);
+      if (vid) { vid.pause(); vid.removeAttribute('src'); vid.load(); vid.remove(); vid = null; }
+    };
+    c.addEventListener('mouseenter', () => {
+      timer = setTimeout(() => {
+        const mp4 = c.dataset.play.split('|')[0];
+        const thumb = c.querySelector('.rthumb');
+        if (!mp4 || !thumb) return;
+        vid = document.createElement('video');
+        vid.className = 'rvid';
+        vid.muted = true; vid.loop = true; vid.playsInline = true;
+        vid.src = fileUrl(mp4);
+        vid.addEventListener('canplay', () => { if (!vid.paused) return; vid.play().catch(() => {}); });
+        thumb.appendChild(vid);
+        vid.play().catch(() => {});
+      }, 200);
+    });
+    c.addEventListener('mouseleave', stop);
+  });
   bind('[data-del]', b => {
     const run = b.dataset.del;
     if (!confirm('Удалить прогон «' + run + '»? Файлы на диске будут удалены безвозвратно.')) return;
@@ -2408,8 +2434,11 @@ function bindRunCards() {
   });
   bind('[data-clearchat]', b => {
     const [project, chat] = b.dataset.clearchat.split('|');
-    if (!confirm('Удалить все прогоны в этом чате (' + b.dataset.cnt + ' шт.)? Файлы на диске будут удалены безвозвратно.')) return;
-    api('/api/chat-clear', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({project, chat})})
+    const keepFav = b.hasAttribute('data-keepfav');
+    const what = keepFav ? 'все прогоны этого чата, кроме избранного' : 'все прогоны в этом чате';
+    if (!confirm('Удалить ' + what + ' (' + b.dataset.cnt + ' шт.)? Файлы на диске будут удалены безвозвратно.')) return;
+    api('/api/chat-clear', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({project, chat, keep_fav: keepFav})})
       .then(() => { loadRuns(); pollJobs(); })
       .catch(e => alert('Не удалось удалить: ' + e.message));
   });
