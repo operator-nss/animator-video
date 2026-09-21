@@ -923,7 +923,8 @@ async def handle_chat_delete(request):
     return web.json_response({'ok': True})
 
 async def handle_inputs(request):
-    files = sorted((ROOT/'inputs').glob('*.png'))
+    exts = ('.png', '.jpg', '.jpeg', '.webp')
+    files = sorted(f for f in (ROOT/'inputs').iterdir() if f.suffix.lower() in exts)
     return web.json_response([f.name for f in files])
 
 async def handle_presets(request):
@@ -935,8 +936,8 @@ async def handle_upload(request):
     if part is None or not part.name == 'file':
         raise web.HTTPBadRequest(text='Expected multipart field "file"')
     name = Path(part.filename or '').name
-    if not name.lower().endswith('.png'):
-        raise web.HTTPBadRequest(text='Только PNG')
+    if not name.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')):
+        raise web.HTTPBadRequest(text='Только PNG, JPG, JPEG, WEBP')
     data = bytearray()
     while True:
         chunk = await part.read_chunk(1 << 16)
@@ -954,18 +955,35 @@ async def handle_upload(request):
             width, height = img.size
     except Exception:
         dest.unlink(missing_ok=True)
-        raise web.HTTPBadRequest(text='Файл не распознан как PNG (повреждён или переименован из другого формата)')
+        raise web.HTTPBadRequest(text='Файл не распознан как изображение (повреждён или переименован из другого формата)')
     return web.json_response({'name': name, 'width': width, 'height': height})
 
 async def handle_generate(request):
     body = await request.json()
-    name = Path(body.get('image', '')).name
     preset = body.get('preset', 'walk')
     seed = int(body.get('seed', 19092026))
     bg = body.get('bg', 'green')
     custom_prompt = str(body.get('prompt') or '').strip()
     if custom_prompt and not 10 <= len(custom_prompt) <= 4000:
         raise web.HTTPBadRequest(text='Промпт: от 10 до 4000 символов')
+    prompts_raw = body.get('prompts')
+    if prompts_raw is not None:
+        if not isinstance(prompts_raw, list) or not 1 <= len(prompts_raw) <= 20:
+            raise web.HTTPBadRequest(text='Промпты: список из 1–20 штук')
+        prompts = []
+        for p in prompts_raw:
+            t = str(p or '').strip()
+            if not 10 <= len(t) <= 4000:
+                raise web.HTTPBadRequest(text='Каждый промпт: от 10 до 4000 символов')
+            prompts.append(t)
+    else:
+        prompts = [custom_prompt] if custom_prompt else []
+    try:
+        repeats = int(body.get('repeats', 1))
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text='Число генераций должно быть целым')
+    if not 1 <= repeats <= 10:
+        raise web.HTTPBadRequest(text='Число генераций: от 1 до 10')
     length = int(body.get('length', 97))
     fps = round(float(body.get('fps', 24)), 3)
     loop = bool(body.get('loop', False))
@@ -988,15 +1006,39 @@ async def handle_generate(request):
         outdir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise web.HTTPBadRequest(text=f'Папка вывода недоступна: {exc}')
-    if custom_prompt:
+    if prompts:
         preset = 'custom'
+    elif preset == 'custom':
+        raise web.HTTPBadRequest(text='Для «Своего описания» нужен хотя бы один промпт (кнопка «Промпты»)')
     elif preset not in PRESETS:
         raise web.HTTPBadRequest(text=f'Неизвестный пресет {preset}')
     if bg not in CHROMA:
         raise web.HTTPBadRequest(text=f'Неизвестный цвет фона {bg}')
-    source = ROOT/'inputs'/name
-    if not source.is_file():
-        raise web.HTTPBadRequest(text=f'inputs/{name} не найден')
+    # Пакет: images = список файлов из inputs (все изображения × все промпты × повторы),
+    # одиночная генерация по-прежнему шлёт image
+    images_raw = body.get('images')
+    if images_raw is not None:
+        if not isinstance(images_raw, list) or not 1 <= len(images_raw) <= 100:
+            raise web.HTTPBadRequest(text='Изображения: список из 1–100 штук')
+        names = []
+        for n in images_raw:
+            n = Path(str(n or '')).name
+            if n and n not in names:
+                names.append(n)
+        if not names:
+            raise web.HTTPBadRequest(text='Изображения: пустой список')
+    else:
+        names = [Path(body.get('image', '') or '').name]
+    sources = []
+    for n in names:
+        source = ROOT/'inputs'/n
+        if not source.is_file():
+            raise web.HTTPBadRequest(text=f'inputs/{n} не найден')
+        sources.append(source)
+    total_tasks = len(sources) * (len(prompts) if prompts else 1) * repeats
+    if total_tasks > 500:
+        raise web.HTTPBadRequest(text=f'Слишком много задач за один раз: {total_tasks} (максимум 500 — '
+                                     f'{len(sources)} изобр. × {(len(prompts) if prompts else 1)} промптов × {repeats})')
     end_name = Path(body.get('end_image') or '').name
     end_source = ROOT/'inputs'/end_name if end_name else None
     if end_source and not end_source.is_file():
@@ -1008,44 +1050,61 @@ async def handle_generate(request):
         missing = ', '.join(wan_missing())
         raise web.HTTPBadRequest(text=f'Веса Wan 2.2 не скачаны ({missing}). '
                                      'Нажмите «Скачать» рядом с выбором движка (~36 ГБ) и дождитесь окончания.')
-    comfy_input = ROOT/'runtime/ComfyUI/input'/name
-    shutil.copy2(source, comfy_input)
     end_input_name = None
     if end_source:
         end_input_name = end_source.name
         shutil.copy2(end_source, ROOT/'runtime/ComfyUI/input'/end_input_name)
     # ComfyUI пишет файлы в outputs/{имя}-{seed} — run_name обязан совпадать с этим путём,
-    # поэтому никаких суффиксов движка: engine виден в workflow-api.json и в карточке задачи
-    run_name = f'{source.stem}-{preset}-{seed}'
-    (ROOT/'outputs'/run_name).mkdir(parents=True, exist_ok=True)
-    if custom_prompt:
-        prompt = custom_prompt.replace('{chroma}', CHROMA_TEXT[bg]) + ' ' + CHROMA_TAIL[bg]
-    else:
-        prompt = (ROOT/'workflows/prompts'/f'{preset}.txt').read_text(encoding='utf-8').replace('{chroma}', CHROMA_TEXT[bg])
-    graph = build_workflow(comfy_input.name, prompt, seed, f'{source.stem}-{preset}',
-                           bg, length, fps, loop, end_input_name, scale, engine)
-    (ROOT/'outputs'/run_name/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')
-    client_id = uuid.uuid4().hex
+    # поэтому никаких суффиксов движка: engine виден в workflow-api.json и в карточке задачи.
+    # Задачи = все изображения × все промпты × повторы; seed каждой — base+k (сквозной счётчик),
+    # чтобы run_name не пересекались; итог = len(sources) * len(prompts) * repeats видео
+    preset_prompt = None
+    if not prompts:
+        preset_prompt = (ROOT/'workflows/prompts'/f'{preset}.txt').read_text(encoding='utf-8').replace('{chroma}', CHROMA_TEXT[bg])
     if not await ensure_comfy():
         raise web.HTTPServiceUnavailable(text='ComfyUI не запускается — подробности в outputs/comfyui-server.err.log')
+    job_ids = []
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.post(f'{COMFY_URL}/prompt', json={'prompt': graph, 'client_id': client_id}) as resp:
-                submitted = await resp.json()
+            k = 0
+            for img_idx, source in enumerate(sources):
+                comfy_input = ROOT/'runtime/ComfyUI/input'/source.name
+                shutil.copy2(source, comfy_input)
+                run_base = f'{source.stem}-{preset}'
+                for p_idx, text in enumerate(prompts or [None]):
+                    for r in range(repeats):
+                        seed_i = seed + k
+                        k += 1
+                        if text:
+                            prompt = text.replace('{chroma}', CHROMA_TEXT[bg]) + ' ' + CHROMA_TAIL[bg]
+                        else:
+                            prompt = preset_prompt
+                        run_name = f'{run_base}-{seed_i}'
+                        (ROOT/'outputs'/run_name).mkdir(parents=True, exist_ok=True)
+                        graph = build_workflow(comfy_input.name, prompt, seed_i, run_base,
+                                               bg, length, fps, loop, end_input_name, scale, engine)
+                        (ROOT/'outputs'/run_name/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')
+                        client_id = uuid.uuid4().hex
+                        async with session.post(f'{COMFY_URL}/prompt', json={'prompt': graph, 'client_id': client_id}) as resp:
+                            submitted = await resp.json()
+                        if submitted.get('node_errors'):
+                            raise web.HTTPBadRequest(text='Валидация не прошла: ' + json.dumps(submitted['node_errors'])[:500])
+                        job_id = uuid.uuid4().hex[:12]
+                        JOBS[job_id] = {'id': job_id, 'status': 'running', 'node': None, 'error': None, 'progress': None,
+                                        'run': run_name, 'mp4': None, 'suggestion': None, 'queue_pos': None,
+                                        'image': source.name, 'seed': seed_i, 'preset': preset, 'outdir': str(outdir),
+                                        'length': length, 'fps': fps, 'loop': loop, 'end': end_input_name, 'scale': scale,
+                                        'engine': engine, 'project': project, 'chat': chat,
+                                        'thumb': f'inputs/{source.name}', 'prompt_id': submitted['prompt_id'],
+                                        'image_i': img_idx + 1, 'image_n': len(sources),
+                                        'prompt_i': p_idx + 1 if text else 0, 'prompt_n': len(prompts),
+                                        'repeat_i': r + 1, 'repeat_n': repeats,
+                                        'started': time.time(), 'finished': None, 'cancelling': False}
+                        job_ids.append(job_id)
+                        asyncio.create_task(track_job(job_id, submitted['prompt_id'], run_name, client_id))
     except aiohttp.ClientConnectorError:
         raise web.HTTPServiceUnavailable(text='ComfyUI не запущен — выполните .\\start-comfyui.ps1')
-    if submitted.get('node_errors'):
-        raise web.HTTPBadRequest(text='Валидация не прошла: ' + json.dumps(submitted['node_errors'])[:500])
-    job_id = uuid.uuid4().hex[:12]
-    JOBS[job_id] = {'id': job_id, 'status': 'running', 'node': None, 'error': None, 'progress': None,
-                     'run': run_name, 'mp4': None, 'suggestion': None, 'queue_pos': None,
-                     'image': source.name, 'seed': seed, 'preset': preset, 'outdir': str(outdir),
-                     'length': length, 'fps': fps, 'loop': loop, 'end': end_input_name, 'scale': scale,
-                     'engine': engine, 'project': project, 'chat': chat,
-                     'thumb': f'inputs/{source.name}', 'prompt_id': submitted['prompt_id'],
-                     'started': time.time(), 'finished': None, 'cancelling': False}
-    asyncio.create_task(track_job(job_id, submitted['prompt_id'], run_name, client_id))
-    return web.json_response({'job': job_id, 'run': run_name})
+    return web.json_response({'jobs': job_ids, 'count': len(job_ids)})
 
 async def handle_jobs(request):
     jobs = sorted(JOBS.values(), key=lambda j: j['started'], reverse=True)
@@ -1681,6 +1740,54 @@ img.wide { width:420px; border-radius:6px;
   border-top-color:transparent; border-radius:50%; animation:r .9s linear infinite;
   vertical-align:-2px; margin-right:6px; }
 @keyframes r { to { transform:rotate(360deg); } }
+
+/* — боковая панель промптов — */
+.spanel-wrap { position:fixed; inset:0; background:rgba(5,8,14,.55); z-index:220; }
+.spanel { position:absolute; top:16px; bottom:16px; right:16px; width:min(440px,calc(100vw - 32px));
+  background:#010919; border:1px solid var(--border); border-radius:14px; box-shadow:var(--shadow);
+  display:flex; flex-direction:column; overflow:hidden; animation:spanel-in .18s ease-out; }
+@keyframes spanel-in { from { transform:translateX(28px); opacity:0; } }
+.spanel-scroll { flex:1; overflow-y:auto; padding:16px 18px 10px; }
+.psec { margin-bottom:14px; }
+.psec-head { display:flex; align-items:center; gap:8px; margin-bottom:6px; }
+.pnum { display:inline-flex; align-items:center; justify-content:center; min-width:22px; height:22px;
+  padding:0 6px; background:#16233c; border:1px solid var(--border); border-radius:7px;
+  color:#0EA5E9; font-size:12px; font-weight:650; }
+.ptitle { font-size:13px; font-weight:600; color:var(--text); }
+.pdel { margin-left:auto; background:none; border:none; color:var(--muted); font-size:18px; line-height:1;
+  padding:0 2px; cursor:pointer; }
+.pdel:hover { color:var(--danger); }
+.psec textarea { width:100%; min-height:96px; resize:vertical; background:var(--input);
+  border:1px solid var(--border); border-radius:10px; color:var(--text); font:inherit;
+  font-size:13.5px; line-height:1.45; padding:10px 12px; }
+.psec textarea:focus { border-color:#0EA5E9; outline:none; }
+.padd { display:block; width:100%; background:var(--panel2); border:1px solid var(--border); border-radius:10px;
+  color:var(--text); font:inherit; padding:9px 12px; cursor:pointer; margin-bottom:4px; }
+.padd:hover { border-color:#0EA5E9; }
+.spanel-actions { display:flex; gap:10px; padding:14px 18px 16px; border-top:1px solid var(--border); }
+.spanel-actions button { flex:1 1 50%; width:50%; padding:10px 12px; font:inherit; font-size:14px;
+  border-radius:10px; cursor:pointer; }
+.sp-cancel { background:var(--panel2); border:1px solid var(--border); color:var(--text); }
+.sp-cancel:hover { border-color:var(--accent); }
+.sp-save { background:#0EA5E9; border:1px solid #0EA5E9; color:#fff; font-weight:600; }
+.sp-save:hover { background:#0284c7; }
+.spanel-title { display:flex; align-items:center; gap:8px; padding:16px 18px 12px; font-size:16px; font-weight:650; }
+.spanel-title .icount { margin-left:auto; font-size:12.5px; font-weight:500; color:#0EA5E9; }
+.bdrop { border:2px dashed var(--border); border-radius:12px; padding:26px 16px; text-align:center;
+  cursor:pointer; margin-bottom:14px; }
+.bdrop.hover { border-color:#0EA5E9; }
+.bdrop .hint { color:var(--muted); font-size:13.5px; line-height:1.5; }
+.bdrop .note { margin-top:6px; }
+.bgrid { display:grid; grid-template-columns:repeat(auto-fill,minmax(110px,1fr)); gap:10px; margin-bottom:14px; }
+.bitem { position:relative; background:var(--panel2); border:1px solid var(--border); border-radius:10px; overflow:hidden; }
+.bthumb { display:block; width:100%; aspect-ratio:1; object-fit:contain;
+  background:repeating-conic-gradient(#232d3f 0 25%, #182131 0 50%) 0 0/12px 12px; }
+.bname { font-size:11.5px; color:var(--muted); padding:4px 6px 6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.bdel { position:absolute; top:4px; right:4px; width:20px; height:20px; background:rgba(13,17,23,.85);
+  border:none; border-radius:6px; color:var(--text); font-size:14px; line-height:1; cursor:pointer; }
+.bdel:hover { color:var(--danger); }
+.batchrow { display:flex; gap:8px; margin-top:10px; }
+.batchrow .btn-ghost { padding:7px 11px; align-self:stretch; }
 </style></head><body>
 <div class="shell">
 <aside class="side">
@@ -1743,6 +1850,10 @@ img.wide { width:420px; border-radius:6px;
       <button class="close hidden" id="charClear" title="Убрать">×</button>
     </div>
     <input type="file" id="file" accept="image/png" class="hidden">
+    <div class="batchrow">
+      <button type="button" class="btn-outlined" id="btnBatch" style="flex:1">➕ Добавить несколько изображений</button>
+      <button type="button" class="btn-ghost hidden" id="batchClear" title="Выйти из пакетного режима (вернуться к одному изображению)">×</button>
+    </div>
     <div class="slider">
       <div class="srow"><span class="sname">масштаб персонажа</span><span class="sval" id="scaleVal">100%</span></div>
       <input type="range" id="scaleSel" min="40" max="110" step="1" value="100">
@@ -1764,8 +1875,8 @@ img.wide { width:420px; border-radius:6px;
     <div class="presets" id="presets"></div>
     <div class="form-row hidden" id="customRow" style="width:100%">
       <label class="field" style="flex:1">
-        промпт — что должен делать персонаж
-        <textarea id="customPrompt" rows="4" style="width:100%;resize:vertical" placeholder="Опишите движение на английском, например: The character slowly draws a sword, swings it twice, then returns to a ready stance…"></textarea>
+        промпты — что должен делать персонаж (по одному видео на каждый)
+        <button type="button" class="btn-outlined" id="btnPrompts" style="width:100%">Промпты</button>
       </label>
     </div>
     <div class="form-row">
@@ -1803,6 +1914,8 @@ img.wide { width:420px; border-radius:6px;
           <button class="dice" id="dice" title="Случайное значение в поле">🎲</button>
           <label class="chkrow"><input type="checkbox" id="seedRnd" checked> случайный</label>
         </span></label>
+      <label class="field" title="Столько видео сделать на каждый промпт: 5 промптов × 5 = 25 видео">генераций
+        <input id="repeatCnt" type="number" min="1" max="10" step="1" value="1" style="width:70px"></label>
       <button class="btn-primary" id="go" disabled>▶ Добавить в очередь</button>
     </div>
     <div class="form-row">
@@ -1965,6 +2078,38 @@ img.wide { width:420px; border-radius:6px;
     <h3>Настройки</h3>
     <div class="kv" id="settingsBody"></div>
   </div>
+</div>
+
+<div class="spanel-wrap hidden" id="promptWrap">
+  <aside class="spanel" role="dialog" aria-label="Промпты">
+    <div class="spanel-scroll">
+      <div id="promptSections"></div>
+      <button type="button" class="padd" id="promptAdd">Добавить промпт</button>
+    </div>
+    <div class="spanel-actions">
+      <button type="button" class="sp-cancel" id="promptCancel">Отмена</button>
+      <button type="button" class="sp-save" id="promptSave">Сохранить</button>
+    </div>
+  </aside>
+</div>
+
+<div class="spanel-wrap hidden" id="imgWrap">
+  <aside class="spanel" role="dialog" aria-label="Изображения">
+    <div class="spanel-title">Изображения <span class="icount" id="imgCount"></span></div>
+    <div class="spanel-scroll">
+      <div class="bdrop" id="batchDrop" role="button" tabindex="0">
+        <div class="hint" id="bdropHint">Перетащите изображения сюда<br>или кликните для выбора</div>
+        <div class="note">PNG, JPG, JPEG, WEBP · можно выбрать сразу много</div>
+      </div>
+      <input type="file" id="batchFile" multiple accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" class="hidden">
+      <div class="bgrid" id="batchGrid"></div>
+      <button type="button" class="padd" id="imgAddMore">Добавить ещё изображений</button>
+    </div>
+    <div class="spanel-actions">
+      <button type="button" class="sp-cancel" id="imgCancel">Отмена</button>
+      <button type="button" class="sp-save" id="imgSave">Сохранить</button>
+    </div>
+  </aside>
 </div>
 
 <script>
@@ -2504,6 +2649,179 @@ function presetChip(p, cls) {
   return `<span class="chip${one ? ' one' : ''}${cls ? ' ' + cls : ''}">${PRESET_ICON[p] || '🎬'} ${PRESET_RU[p] || p}</span>`;
 }
 
+// — несколько промптов: кнопка вместо поля + боковая панель —
+let prompts = [];
+try { prompts = JSON.parse(localStorage.getItem('prompts') || '[]'); } catch (e) {}
+if (!Array.isArray(prompts)) prompts = [];
+const PROMPT_PH = 'Опишите движение на английском, например: The character slowly draws a sword, swings it twice, then returns to a ready stance…';
+
+function renderPromptBtn() {
+  const n = prompts.filter(p => (p || '').trim()).length;
+  $('btnPrompts').textContent = n ? 'Промпты · ' + n : 'Промпты';
+}
+function renumberPromptSections() {
+  [...$('promptSections').children].forEach((s, i) => { s.querySelector('.pnum').textContent = i + 1; });
+}
+function promptSection(text) {
+  const sec = document.createElement('div');
+  sec.className = 'psec';
+  const head = document.createElement('div');
+  head.className = 'psec-head';
+  head.innerHTML = '<span class="pnum"></span><span class="ptitle">Промпт</span>' +
+                   '<button type="button" class="pdel" title="Удалить промпт">×</button>';
+  head.querySelector('.pdel').onclick = () => {
+    sec.remove();
+    if (!$('promptSections').children.length) $('promptSections').appendChild(promptSection(''));
+    renumberPromptSections();
+  };
+  const ta = document.createElement('textarea');
+  ta.rows = 4;
+  ta.placeholder = PROMPT_PH;
+  ta.value = text || '';
+  sec.append(head, ta);
+  return sec;
+}
+function openPromptPanel() {
+  const box = $('promptSections');
+  box.innerHTML = '';
+  (prompts.length ? prompts : ['']).forEach(t => box.appendChild(promptSection(t)));
+  renumberPromptSections();
+  $('promptWrap').classList.remove('hidden');
+  const first = box.querySelector('textarea');
+  if (first) setTimeout(() => first.focus(), 60);
+}
+function closePromptPanel() { $('promptWrap').classList.add('hidden'); }
+$('btnPrompts').onclick = openPromptPanel;
+$('promptAdd').onclick = () => {
+  const sec = promptSection('');
+  $('promptSections').appendChild(sec);
+  renumberPromptSections();
+  sec.querySelector('textarea').focus();
+  sec.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+};
+$('promptCancel').onclick = closePromptPanel;
+$('promptWrap').onclick = e => { if (e.target === e.currentTarget) closePromptPanel(); };
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !$('promptWrap').classList.contains('hidden')) closePromptPanel();
+});
+$('promptSave').onclick = () => {
+  const texts = [...$('promptSections').querySelectorAll('textarea')].map(t => t.value.trim()).filter(Boolean);
+  if (!texts.length) { alert('Добавьте хотя бы один промпт'); return; }
+  if (texts.some(t => t.length < 10)) { alert('Каждый промпт — минимум 10 символов'); return; }
+  if (texts.length > 20) { alert('Максимум 20 промптов за раз'); return; }
+  prompts = texts;
+  localStorage.setItem('prompts', JSON.stringify(prompts));
+  renderPromptBtn();
+  closePromptPanel();
+};
+renderPromptBtn();
+
+// — пакет изображений: кнопка + боковая панель, генерация «все изображения × все промпты» —
+let batchImages = [];
+try { batchImages = JSON.parse(localStorage.getItem('batchImages') || '[]'); } catch (e) {}
+if (!Array.isArray(batchImages)) batchImages = [];
+let batchDraft = [];
+let batchBusy = 0;
+
+function updateGoEnabled() { $('go').disabled = !(currentImage || batchImages.filter(Boolean).length); }
+function renderBatchRow() {
+  const n = batchImages.filter(Boolean).length;
+  $('btnBatch').textContent = n ? '🖼 Изображений: ' + n + ' — изменить' : '➕ Добавить несколько изображений';
+  $('btnBatch').title = n ? 'Пакетный режим: по одному видео на каждое изображение × каждый промпт' : '';
+  $('batchClear').classList.toggle('hidden', !n);
+  updateGoEnabled();
+}
+function renderBatchGrid() {
+  const grid = $('batchGrid');
+  grid.innerHTML = '';
+  batchDraft.forEach((name, idx) => {
+    const it = document.createElement('div');
+    it.className = 'bitem';
+    const img = document.createElement('img');
+    img.className = 'bthumb';
+    img.src = fileUrl('inputs/' + name);
+    img.alt = name;
+    img.loading = 'lazy';
+    const nm = document.createElement('div');
+    nm.className = 'bname';
+    nm.textContent = name;
+    nm.title = name;
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'bdel';
+    del.title = 'Убрать ' + name;
+    del.textContent = '×';
+    del.onclick = () => { batchDraft.splice(idx, 1); renderBatchGrid(); };
+    it.append(img, nm, del);
+    grid.appendChild(it);
+  });
+  $('imgCount').textContent = batchDraft.length ? batchDraft.length + ' шт.' : '';
+  $('imgSave').disabled = batchBusy > 0;
+  $('bdropHint').innerHTML = batchBusy > 0
+    ? 'Загрузка файлов… (осталось ' + batchBusy + ')'
+    : 'Перетащите изображения сюда<br>или кликните для выбора';
+}
+function openImgPanel() {
+  batchDraft = batchImages.filter(Boolean).slice();
+  renderBatchGrid();
+  $('imgWrap').classList.remove('hidden');
+}
+function closeImgPanel() { $('imgWrap').classList.add('hidden'); }
+async function uploadBatchFiles(files) {
+  const okExt = /\.(png|jpe?g|webp)$/i;
+  const list = [...files].filter(f => okExt.test(f.name));
+  const skipped = files.length - list.length;
+  if (skipped) alert('Пропущено файлов не в формате PNG/JPG/JPEG/WEBP: ' + skipped);
+  if (!list.length) return;
+  const known = new Set(batchDraft);
+  try { (await api('/api/inputs')).forEach(n => known.add(n)); } catch (e) {}
+  for (const f of list) {
+    let name = f.name;
+    if (known.has(name)) {
+      const dot = name.lastIndexOf('.');
+      const base = dot > 0 ? name.slice(0, dot) : name;
+      const ext = dot > 0 ? name.slice(dot) : '';
+      let i = 2;
+      while (known.has(base + '-' + i + ext)) i++;
+      name = base + '-' + i + ext;
+    }
+    known.add(name);
+    batchBusy++; renderBatchGrid();
+    try {
+      const fd = new FormData();
+      fd.append('file', f, name);
+      const r = await api('/api/upload', { method: 'POST', body: fd });
+      batchDraft.push(r.name);
+    } catch (e) {
+      alert('Не удалось загрузить ' + f.name + ': ' + e.message);
+    } finally {
+      batchBusy--; renderBatchGrid();
+    }
+  }
+}
+$('btnBatch').onclick = openImgPanel;
+$('batchClear').onclick = () => { batchImages = []; localStorage.removeItem('batchImages'); renderBatchRow(); };
+$('imgCancel').onclick = closeImgPanel;
+$('imgWrap').onclick = e => { if (e.target === e.currentTarget) closeImgPanel(); };
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !$('imgWrap').classList.contains('hidden')) closeImgPanel();
+});
+$('imgSave').onclick = () => {
+  if (batchBusy) return;
+  batchImages = batchDraft.filter(Boolean).slice();
+  localStorage.setItem('batchImages', JSON.stringify(batchImages));
+  closeImgPanel();
+  renderBatchRow();
+  loadInputs();
+};
+$('imgAddMore').onclick = () => $('batchFile').click();
+$('batchDrop').onclick = () => $('batchFile').click();
+$('batchFile').onchange = e => { uploadBatchFiles(e.target.files); e.target.value = ''; };
+$('batchDrop').ondragover = e => { e.preventDefault(); $('batchDrop').classList.add('hover'); };
+$('batchDrop').ondragleave = () => $('batchDrop').classList.remove('hover');
+$('batchDrop').ondrop = e => { e.preventDefault(); $('batchDrop').classList.remove('hover'); uploadBatchFiles(e.dataTransfer.files); };
+renderBatchRow();
+
 const CHROMA_HEX = { green:'#00ff00', blue:'#0000ff', magenta:'#ff00ff' };
 const charSrc = new Image();
 charSrc.onload = drawChar;
@@ -2534,7 +2852,7 @@ function setImage(name) {
     $('dropHint').classList.remove('hidden');
     $('existing').value = '';
   }
-  $('go').disabled = !currentImage;
+  updateGoEnabled();
 }
 $('drop').onclick = e => { if (e.target.id !== 'charClear') $('file').click(); };
 $('btnReplace').onclick = () => $('file').click();
@@ -2669,6 +2987,7 @@ bindRange($('expStart'), $('expStartVal'), v => 'от ' + v);
 bindRange($('expEnd'), $('expEndVal'), v => 'до ' + v);
 bindRange($('expStride'), $('expStrideVal'), v => 'шаг ' + v + ' · ' + (24 / v).toFixed(0) + ' fps');
 $('outDir').value = localStorage.getItem('outDir') || 'outputs';
+$('repeatCnt').value = localStorage.getItem('repeatCnt') || '1';
 $('pickDir').onclick = async () => {
   $('pickDir').disabled = true;
   $('pickDir').textContent = '⏳';
@@ -2681,24 +3000,31 @@ $('pickDir').onclick = async () => {
   $('pickDir').textContent = '📂';
 };
 $('go').onclick = async () => {
-  if (!currentImage) return;
+  const batchOn = batchImages.filter(Boolean).length > 0;
+  const srcImages = batchOn ? batchImages.filter(Boolean) : (currentImage ? [currentImage] : []);
+  if (!srcImages.length) return;
   $('go').disabled = true;
   const outdir = $('outDir').value.trim() || 'outputs';
   localStorage.setItem('outDir', outdir);
-  const customText = preset === 'custom' ? $('customPrompt').value.trim() : '';
-  if (preset === 'custom' && customText.length < 10) { alert('Опишите движение (минимум 10 символов)'); $('go').disabled = false; return; }
+  const customTexts = preset === 'custom' ? prompts.map(p => (p || '').trim()).filter(Boolean) : [];
+  if (preset === 'custom' && !customTexts.length) { alert('Нажмите «Промпты» и добавьте хотя бы один промпт'); $('go').disabled = false; return; }
+  const repeats = Math.min(10, Math.max(1, Math.round(+$('repeatCnt').value || 1)));
+  $('repeatCnt').value = repeats;
+  localStorage.setItem('repeatCnt', repeats);
   try {
     const res = await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ image: currentImage, project: curProject, chat: curChat,
+      body: JSON.stringify({ image: batchOn ? undefined : currentImage, images: batchOn ? srcImages : undefined,
+                             project: curProject, chat: curChat,
                              seed: $('seedRnd').checked ? Math.floor(Math.random() * 1e8) : (+$('seed').value || 0),
-                             prompt: customText || undefined,
+                             prompts: customTexts.length ? customTexts : undefined,
+                             repeats,
                              preset, bg: bgVal, engine,
                              scale: +$('scaleSel').value / 100,
                              length: durFrames(), fps: durFrames() / +$('lengthSel').value,
                              loop: $('loopChk').checked, end_image: endImage || undefined, outdir }) });
     tab = 'queue'; syncTabs(); pollJobs(); loadRuns();
   } catch (e) { alert(e.message); }
-  $('go').disabled = !currentImage;
+  updateGoEnabled();
 };
 
 function syncTabs() {
@@ -2772,7 +3098,7 @@ function renderJobs() {
     return;
   }
   $('queueList').innerHTML = list.map(j => {
-    const meta = `${j.length ?? 97} кадров · ${+((j.fps ?? 24)).toFixed(2)} fps${j.engine === 'wan' ? ' · Wan 2.2' : ''}${j.loop ? ' · 🔁' : ''}${j.end ? ' · от→до' : ''}${j.scale && j.scale !== 1 ? ' · масштаб ' + Math.round(j.scale * 100) + '%' : ''} · seed: ${j.seed}`;
+    const meta = `${j.length ?? 97} кадров · ${+((j.fps ?? 24)).toFixed(2)} fps${j.engine === 'wan' ? ' · Wan 2.2' : ''}${j.loop ? ' · 🔁' : ''}${j.end ? ' · от→до' : ''}${j.scale && j.scale !== 1 ? ' · масштаб ' + Math.round(j.scale * 100) + '%' : ''}${j.image_n > 1 ? ' · 🖼 ' + j.image_i + '/' + j.image_n : ''}${j.prompt_n > 1 ? ' · промпт ' + j.prompt_i + '/' + j.prompt_n : ''}${j.repeat_n > 1 ? ' · повтор ' + j.repeat_i + '/' + j.repeat_n : ''} · seed: ${j.seed}`;
     const pct = j.progress && j.progress[1] ? Math.round(j.progress[0] / j.progress[1] * 100) : null;
     const elapsed = (Date.now() / 1000 - j.started);
     let stat, bar = '';
