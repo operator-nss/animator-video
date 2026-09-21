@@ -102,6 +102,7 @@ NODE_NAMES = {
 JOBS = {}
 COMFY_PROCESS = None
 COMFY_STARTING = False
+COMFY_RELAY = False   # задача автозапуска из readiness уже создана (защита от дублирования)
 SHUTDOWN = {'armed': False, 'at': None, 'fired': False}  # «выключить ПК после очереди»
 MODELS = [
     ('diffusion_models', 'hunyuanvideo1.5_480p_i2v_step_distilled_fp8_scaled.safetensors'),
@@ -465,7 +466,12 @@ async def setup_all_task():
         SETUP['running'] = False
         SETUP['step'] = None
 
+def _comfy_relay_done(_):
+    global COMFY_RELAY
+    COMFY_RELAY = False
+
 async def handle_readiness(request):
+    global COMFY_RELAY
     models = []
     for folder, name in MODELS:
         path = ROOT/'runtime/ComfyUI/models'/folder/name
@@ -477,6 +483,11 @@ async def handle_readiness(request):
                 server_up = resp.status == 200
     except Exception:
         server_up = False
+    # ComfyUI упал, но всё установлено — поднимаем сами, чтобы не требовать «настройку»
+    if not server_up and not COMFY_STARTING and not COMFY_RELAY \
+            and not SETUP['running'] and comfy_installed():
+        COMFY_RELAY = True
+        asyncio.create_task(ensure_comfy()).add_done_callback(_comfy_relay_done)
     return web.json_response({
         'venv': True,
         'git': have_git(),
@@ -1458,13 +1469,28 @@ PAGE = """<!doctype html>
 body { margin:0; background:var(--bg); color:var(--text);
   font-family:"Segoe UI",system-ui,sans-serif; font-size:14px; }
 .wrap { flex:1; min-width:0; }
-.shell { display:flex; gap:18px; max-width:1500px; margin:0 auto; padding:20px 24px 48px; align-items:flex-start; }
+.shell { display:flex; gap:18px; width:100%; padding:20px 24px 48px; align-items:flex-start; }
 body { font-family: Inter, 'SF Pro Display', 'SF Pro Text', 'Segoe UI', system-ui, sans-serif; }
 .side { width:438px; flex:none; display:flex; flex-direction:column; overflow:hidden;
   height:calc(100vh - 28px); position:sticky; top:14px;
   border-radius:23px; border:1px solid #223047; padding:0 20px;
   background:linear-gradient(180deg, #121B29 0%, #0F1622 30%, #0D141F 100%);
   box-shadow:0 18px 50px rgba(0,0,0,.20), inset 0 1px 0 rgba(255,255,255,.02); }
+.side-collapse { width:48px; height:48px; border-radius:14px; border:1px solid #32405A; cursor:pointer;
+  display:flex; align-items:center; justify-content:center; color:#F3F6FC;
+  background:linear-gradient(180deg, #26344C 0%, #182338 100%); transition:filter 140ms ease, transform 100ms ease; }
+.side-collapse:hover { filter:brightness(1.15); }
+.side-collapse:active { transform:scale(.97); }
+.side-collapse svg { transition:transform 160ms ease; }
+.side-tools { display:flex; gap:8px; align-items:center; flex:none; }
+.side.collapsed { width:72px; padding:14px 12px; }
+.side.collapsed .side-head { justify-content:center; min-height:0; }
+.side.collapsed .side-title, .side.collapsed .side-tools .addbtn,
+.side.collapsed .psearch, .side.collapsed .plist, .side.collapsed .archrow,
+.side.collapsed .sdiv, .side.collapsed .side-head2, .side.collapsed .clist,
+.side.collapsed .side-foot { display:none; }
+.side.collapsed .side-collapse { width:100%; }
+.side.collapsed .side-collapse svg { transform:rotate(180deg); }
 @media (max-width: 1500px) { .side { width:360px; } }
 .side-head { display:flex; align-items:center; justify-content:space-between; min-height:62px; flex:none; }
 .side-title { font-size:28px; font-weight:700; color:#F3F6FC; letter-spacing:-.02em; }
@@ -1821,6 +1847,18 @@ img.wide { width:420px; border-radius:6px;
   vertical-align:-2px; margin-right:6px; }
 @keyframes r { to { transform:rotate(360deg); } }
 
+/* — глобальный прелоадер: блокирует экран, пока сервер выполняет запрос — */
+.busy-wrap { position:fixed; inset:0; z-index:500; background:rgba(5,8,14,.55);
+  display:flex; align-items:center; justify-content:center;
+  opacity:0; pointer-events:none; transition:opacity .15s; }
+.busy-wrap.on { opacity:1; pointer-events:all; }
+.busy-box { display:flex; flex-direction:column; align-items:center; gap:14px;
+  background:var(--panel); border:1px solid var(--border); border-radius:14px;
+  padding:28px 40px; box-shadow:var(--shadow); }
+.busy-spin { width:38px; height:38px; border:4px solid var(--accent);
+  border-top-color:transparent; border-radius:50%; animation:r .9s linear infinite; }
+.busy-text { font-size:15px; }
+
 /* — боковая панель промптов — */
 .spanel-wrap { position:fixed; inset:0; background:rgba(5,8,14,.55); z-index:220; }
 .spanel { position:absolute; top:16px; bottom:16px; right:16px; width:min(440px,calc(100vw - 32px));
@@ -1877,12 +1915,17 @@ img.wide { width:420px; border-radius:6px;
 .batchrow .btn-ghost { padding:7px 11px; align-self:stretch; }
 </style></head><body>
 <div class="shell">
-<aside class="side">
+<aside class="side" id="sidePanel">
   <div class="side-head">
     <div class="side-title">Проекты</div>
-    <button class="addbtn" id="projAdd" aria-label="Создать проект" title="Создать проект">
-      <svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-    </button>
+    <div class="side-tools">
+      <button class="side-collapse" id="sideToggle" aria-label="Свернуть панель" title="Свернуть панель">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+      </button>
+      <button class="addbtn" id="projAdd" aria-label="Создать проект" title="Создать проект">
+        <svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+    </div>
   </div>
   <div class="psearch">
     <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
@@ -2149,6 +2192,8 @@ img.wide { width:420px; border-radius:6px;
     <h3>Как пользоваться</h3>
     <ul>
       <li>Перетащите PNG персонажа с прозрачным фоном (или выберите из inputs).</li>
+      <li>Кнопка «⟨» справа от заголовка «Проекты» сворачивает левую панель в узкую полоску (стрелка «⟩» разворачивает обратно); состояние запоминается.</li>
+      <li>Пока сервер выполняет ваш запрос (загрузка файла, архив, поиск цикла, экспорт…), экран прикрывается плашкой «Обработка…» и блокируется — это нормально, дождитесь окончания.</li>
       <li>Выберите пресет анимации, при желании — seed, и нажмите «Добавить в очередь».</li>
       <li>«Промпты» (для «Своего описания»): каждому промпту можно дать название — например, «выпад мечом»; оно видно в очереди и на карточке прогона. Чекбокс слева от номера включает промпт в генерацию — снятый остаётся в списке (потускнеет), но видео по нему не делается; кнопка показывает «Промпты · 2/5».</li>
       <li>Генерация занимает 1–2 минуты; прогресс виден в очереди.</li>
@@ -2167,6 +2212,13 @@ img.wide { width:420px; border-radius:6px;
     <button class="mclose" data-close>×</button>
     <h3>Настройки</h3>
     <div class="kv" id="settingsBody"></div>
+  </div>
+</div>
+
+<div class="busy-wrap" id="busyWrap" aria-hidden="true">
+  <div class="busy-box">
+    <div class="busy-spin"></div>
+    <div class="busy-text" id="busyText">Обработка…</div>
   </div>
 </div>
 
@@ -2221,14 +2273,44 @@ let tree = {projects: []}, curProject = null, curChat = null, viewAllChats = fal
 
 let authToken = localStorage.getItem('authToken') || '';
 let BASE = localStorage.getItem('srvBase') || '';
+
+// Глобальный прелоадер: счётчик активных запросов, экран блокируется,
+// если запрос длится дольше 300 мс (быстрые ответы не мигают плашкой).
+let busyN = 0, busyTimer = null, busyShownAt = 0;
+const BUSY_DEFAULT = 'Обработка…';
+function busyShow(label) {
+  busyN++;
+  if (label) $('busyText').textContent = label;
+  if (busyTimer) return;
+  busyTimer = setTimeout(() => {
+    busyTimer = null;
+    if (busyN > 0) { $('busyWrap').classList.add('on'); busyShownAt = Date.now(); }
+  }, 300);
+}
+function busyHide() {
+  busyN = Math.max(0, busyN - 1);
+  if (busyN) return;
+  if (busyTimer) { clearTimeout(busyTimer); busyTimer = null; return; }
+  const wrap = $('busyWrap');
+  if (!wrap.classList.contains('on')) return;
+  const hide = () => { if (!busyN) { wrap.classList.remove('on'); $('busyText').textContent = BUSY_DEFAULT; } };
+  const left = 400 - (Date.now() - busyShownAt);   // не мигать: плашка висит минимум 400 мс
+  if (left > 0) setTimeout(hide, left); else hide();
+}
 async function api(path, opts) {
   await waitBoot();
   opts = opts || {};
-  opts.headers = Object.assign({}, opts.headers, authToken ? {'X-Auth': authToken} : {});
-  const r = await fetch(BASE + path, opts);
-  if (r.status === 401) { authToken = ''; localStorage.removeItem('authToken'); await askPin(); throw new Error('Нужен PIN'); }
-  if (!r.ok) throw new Error((await r.text()) || r.statusText);
-  return r.json();
+  const quiet = opts.quiet;   // фоновый опрос (поллинг) — без прелоадера
+  if (!quiet) busyShow(opts.busyLabel);
+  try {
+    opts.headers = Object.assign({}, opts.headers, authToken ? {'X-Auth': authToken} : {});
+    const r = await fetch(BASE + path, opts);
+    if (r.status === 401) { authToken = ''; localStorage.removeItem('authToken'); await askPin(); throw new Error('Нужен PIN'); }
+    if (!r.ok) throw new Error((await r.text()) || r.statusText);
+    return await r.json();
+  } finally {
+    if (!quiet) busyHide();
+  }
 }
 function askPin() {
   return new Promise(resolve => {
@@ -2271,16 +2353,19 @@ function runNameOf(path) {
   return run;
 }
 function downloadZip(run) {
+  busyShow('Готовим архив…');
   fetch(BASE + '/api/run-zip?run=' + encodeURIComponent(run), {headers: authToken ? {'X-Auth': authToken} : {}})
     .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.blob(); })
     .then(b => { const a = document.createElement('a'); a.href = URL.createObjectURL(b);
       a.download = run + '.zip'; document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(a.href), 8000); })
-    .catch(e => alert('Не удалось скачать ZIP: ' + e.message));
+    .catch(e => alert('Не удалось скачать ZIP: ' + e.message))
+    .finally(() => busyHide());
 }
 let favZipScope = {};   // текущий охват архива избранного: {} | {project} | {project, chat}
 $('favZip').onclick = () => {
   const q = new URLSearchParams(favZipScope).toString();
+  busyShow('Собираем архив избранного…');
   fetch(BASE + '/api/fav-zip' + (q ? '?' + q : ''), {headers: authToken ? {'X-Auth': authToken} : {}})
     .then(r => { if (!r.ok) return r.text().then(t => { throw new Error(t || ('HTTP ' + r.status)); });
       const cd = r.headers.get('Content-Disposition') || '';
@@ -2289,7 +2374,8 @@ $('favZip').onclick = () => {
     .then(([b, name]) => { const a = document.createElement('a'); a.href = URL.createObjectURL(b);
       a.download = name; document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(a.href), 8000); })
-    .catch(e => alert('Не удалось собрать архив: ' + e.message));
+    .catch(e => alert('Не удалось собрать архив: ' + e.message))
+    .finally(() => busyHide());
 };
 function openFolder(path) {
   if (REMOTE) { downloadZip(runNameOf(path)); return; }
@@ -2528,6 +2614,20 @@ $('chatList').addEventListener('click', e => {
 $('chatList').addEventListener('keydown', e => rowActivate(e));
 $('archRow').onclick = () => alert('Архив пока пуст');
 $('allProjects').onclick = () => { viewAllChats = !viewAllChats; chatFocus = false; renderNav(); renderRuns(); loadRuns(); };
+const sidePanel = $('sidePanel');
+function syncSide() {
+  const collapsed = localStorage.getItem('sideCollapsed') === '1';
+  sidePanel.classList.toggle('collapsed', collapsed);
+  const label = collapsed ? 'Развернуть панель' : 'Свернуть панель';
+  $('sideToggle').title = label;
+  $('sideToggle').setAttribute('aria-label', label);
+}
+$('sideToggle').onclick = () => {
+  const collapsed = !sidePanel.classList.contains('collapsed');
+  localStorage.setItem('sideCollapsed', collapsed ? '1' : '0');
+  syncSide();
+};
+syncSide();
 $('projAdd').onclick = async () => {
   const name = await askName('Новый проект', '');
   if (!name) return;
@@ -2550,8 +2650,8 @@ document.addEventListener('click', e => {
 });
 
 let lastRuns = [];
-async function loadRuns() {
-  try { lastRuns = await api('/api/runs'); renderRuns(); renderChats(); } catch (e) {}
+async function loadRuns(quiet) {
+  try { lastRuns = await api('/api/runs', {quiet}); renderRuns(); renderChats(); } catch (e) {}
 }
 $('showAll').onclick = () => { showAll = !showAll; renderRuns();
   $('showAll').textContent = showAll ? 'Показать последние ↓' : 'Показать все →'; };
@@ -2926,7 +3026,7 @@ async function uploadBatchFiles(files) {
     try {
       const fd = new FormData();
       fd.append('file', f, name);
-      const r = await api('/api/upload', { method: 'POST', body: fd });
+      const r = await api('/api/upload', { method: 'POST', body: fd, busyLabel:'Загружаем файл…' });
       batchDraft.push(r.name);
     } catch (e) {
       alert('Не удалось загрузить ' + f.name + ': ' + e.message);
@@ -3025,7 +3125,7 @@ async function uploadEnd(file) {
   if (!file.name.toLowerCase().endsWith('.png')) { alert('Нужен PNG'); return; }
   const fd = new FormData(); fd.append('file', file);
   try {
-    const info = await api('/api/upload', { method: 'POST', body: fd });
+    const info = await api('/api/upload', { method: 'POST', body: fd, busyLabel:'Загружаем файл…' });
     setEndImage(info.name);
   } catch (e) { alert('Ошибка загрузки: ' + e.message); }
 }
@@ -3034,7 +3134,7 @@ async function upload(file) {
   if (!file.name.toLowerCase().endsWith('.png')) { alert('Нужен PNG'); return; }
   const fd = new FormData(); fd.append('file', file);
   try {
-    const info = await api('/api/upload', { method: 'POST', body: fd });
+    const info = await api('/api/upload', { method: 'POST', body: fd, busyLabel:'Загружаем файл…' });
     setImage(info.name);
     loadInputs().then(() => $('existing').value = info.name);
   } catch (e) { alert('Ошибка загрузки: ' + e.message); }
@@ -3084,7 +3184,7 @@ function syncEngine() {
 }
 async function pollWan() {
   if (engine !== 'wan') return;
-  try { wanState = await api('/api/wan-models'); } catch (e) { return; }
+  try { wanState = await api('/api/wan-models', {quiet:true}); } catch (e) { return; }
   renderWan();
 }
 function renderWan() {
@@ -3151,7 +3251,7 @@ $('go').onclick = async () => {
   $('repeatCnt').value = repeats;
   localStorage.setItem('repeatCnt', repeats);
   try {
-    const res = await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
+    const res = await api('/api/generate', { method:'POST', busyLabel:'Добавляем в очередь…', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ image: batchOn ? undefined : currentImage, images: batchOn ? srcImages : undefined,
                              project: curProject, chat: curChat,
                              seed: $('seedRnd').checked ? Math.floor(Math.random() * 1e8) : (+$('seed').value || 0),
@@ -3186,15 +3286,15 @@ let lastJobs = [];
 let lastDoneCount = -1;
 async function pollJobs() {
   try {
-    lastJobs = await api('/api/jobs'); renderJobs();
+    lastJobs = await api('/api/jobs', {quiet:true}); renderJobs();
     const done = lastJobs.filter(j => j.status !== 'running').length;
-    if (done !== lastDoneCount) { lastDoneCount = done; loadRuns(); }
+    if (done !== lastDoneCount) { lastDoneCount = done; loadRuns(true); }
   } catch (e) {}
 }
 
 let sdState = null;
 async function pollShutdown() {
-  try { sdState = await api('/api/shutdown'); renderSd(); } catch (e) {}
+  try { sdState = await api('/api/shutdown', {quiet:true}); renderSd(); } catch (e) {}
 }
 function renderSd() {
   if (!sdState) return;
@@ -3368,7 +3468,7 @@ async function selectRun(run, presetHint) {
       'Сравните пару: если позы совпадают достаточно — экспортируйте весь диапазон. ' +
       '<span class="spin"></span>Ищу и внутренний цикл…';
     try {
-      const s = await api('/api/loop?run=' + encodeURIComponent(run));
+      const s = await api('/api/loop?run=' + encodeURIComponent(run), {busyLabel:'Ищем цикл…'});
       $('loopSuggest').innerHTML = '🔁 Видео сгенерировано с привязкой последнего кадра к первому. ' +
         `Сравните пару: если позы совпадают достаточно — весь диапазон (поля уже заполнены). ` +
         `Если шов заметен — точнее внутренний цикл: период ${s.period}, с кадра ${s.start + 1} (шов ${s.seam.toFixed(1)}).`;
@@ -3387,7 +3487,7 @@ async function selectRun(run, presetHint) {
   }
   $('loopSuggest').innerHTML = '<span class="spin"></span>Ищу период цикла…';
   try {
-    const s = await api('/api/loop?run=' + encodeURIComponent(run));
+    const s = await api('/api/loop?run=' + encodeURIComponent(run), {busyLabel:'Ищем цикл…'});
     $('loopSuggest').innerHTML =
       `Предложение: период <b>${s.period}</b> кадров (${(s.period / 24).toFixed(2)} с), ` +
       `шов ${s.seam.toFixed(1)} — кадры ${s.start + 1} и ${s.start + s.period + 1}. ` +
@@ -3409,7 +3509,7 @@ $('expGo').onclick = async () => {
   $('expGo').disabled = true;
   $('expStatus').innerHTML = '<span class="spin"></span>Экспорт…';
   try {
-    const res = await api('/api/export', { method:'POST', headers:{'Content-Type':'application/json'},
+    const res = await api('/api/export', { method:'POST', busyLabel:'Экспортируем кадры…', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ run: selected, start: +$('expStart').value, end: +$('expEnd').value,
                              stride: +$('expStride').value, name: $('expName').value,
                              bg: selectedBg || 'green' }) });
@@ -3429,7 +3529,7 @@ $('expGo').onclick = async () => {
 let setupTimer = null;
 async function checkSetup() {
   let r;
-  try { r = await api('/api/readiness'); } catch (e) { return; }
+  try { r = await api('/api/readiness', {quiet:true}); } catch (e) { return; }
   if (r.comfy_starting) return;  // ComfyUI поднимается автоматически — окно настройки не нужно
   const allOk = r.all_models_ok && r.comfy_dir && r.server_up && r.deps && r.kitchen && r.custom_node;
   if (!allOk) {
@@ -3439,14 +3539,14 @@ async function checkSetup() {
 }
 async function setupTick() {
   if ($('setupModal').classList.contains('hidden')) { clearInterval(setupTimer); setupTimer = null; return; }
-  const st = await api('/api/setup/status').catch(() => null);
-  const r = await api('/api/readiness').catch(() => null);
+  const st = await api('/api/setup/status', {quiet:true}).catch(() => null);
+  const r = await api('/api/readiness', {quiet:true}).catch(() => null);
   if (r && st) renderSetup(r, st);
   const allOk = r && r.all_models_ok && r.comfy_dir && r.server_up && r.deps && r.kitchen && r.custom_node;
   if (allOk && st && !st.running && !st.error) {
     $('setupModal').classList.add('hidden');
     clearInterval(setupTimer); setupTimer = null;
-    loadRuns();
+    loadRuns(true);
   }
 }
 function fmtSetupBytes(value) {
@@ -3517,6 +3617,7 @@ function renderSetup(r, st) {
     : `<span class="chip one">${missingModels.length} из 5 отсутствуют</span>`;
   const depsRunning = stStep('torch') === 'run' || stStep('deps') === 'run';
   const depsState = depsRunning ? chipRun : ((r.deps && r.kitchen) ? chipOk : chipNo);
+  const comfyStarting = r.comfy_starting && !r.server_up;
   const rows = [
     ['Python-окружение (.venv)', chipOk],
     ['Git', r.git ? chipOk : '<span class="chip one">не найден — установите с git-scm.com</span>'],
@@ -3524,12 +3625,14 @@ function renderSetup(r, st) {
     ['Зависимости Python (PyTorch и др.)', depsState],
     ['Узел зацикливания', r.custom_node ? chipOk : chipNo],
     ['Модели (21,5 ГБ)', modelsCell],
-    ['Сервер ComfyUI', rowState('server', r.server_up)],
+    ['Сервер ComfyUI', comfyStarting ? chipRun + ' запускаем…' : rowState('server', r.server_up)],
   ].map(x => `<tr><td style="padding:5px 0">${x[0]}</td><td style="text-align:right">${x[1]}</td></tr>`).join('');
   let body = `<table style="width:100%;border-collapse:collapse;font-size:13.5px">${rows}</table>`;
   body += renderSetupDownloads(st);
   const allOk = r.all_models_ok && r.comfy_dir && r.server_up && r.deps && r.kitchen && r.custom_node;
-  if (!allOk) {
+  if (!allOk && comfyStarting) {
+    body += `<div class="mrow"><span class="note">Запускаем ComfyUI (до минуты) — окно закроется само, ничего доустанавливать не нужно.</span></div>`;
+  } else if (!allOk) {
     body += `<div class="mrow"><span class="note">${st && st.step ? esc(st.step) : 'Недостающее установится автоматически; можно свернуть окно — установка продолжится.'}</span>
       <button class="btn-primary" id="setupRun" ${st && st.running ? 'disabled' : ''}>${st && st.running ? 'Установка…' : (st && st.error ? 'Повторить' : 'Установить всё недостающее')}</button></div>`;
   }
@@ -3585,6 +3688,7 @@ function initModeChooser() {
       $('modeScan').disabled = true;
       $('modeScan').textContent = '🔍 Ищем…';
       $('scanResults').innerHTML = '';
+      busyShow('Ищем компьютеры в сети…');
       try {
         const r = await fetch(BASE + '/api/scan', {method:'POST'}).then(x => x.ok ? x.json() : null);
         if (!r) throw new Error('HTTP ошибка');
@@ -3599,6 +3703,7 @@ function initModeChooser() {
           $('modeConnect').click();
         });
       } catch (e) { $('modeErr').textContent = 'Сканирование не удалось: ' + e.message; }
+      busyHide();
       $('modeScan').disabled = false;
       $('modeScan').textContent = '🔍 Найти компьютеры в сети';
     };
