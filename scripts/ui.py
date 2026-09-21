@@ -1125,6 +1125,26 @@ async def handle_jobs(request):
 
 async def handle_cancel(request):
     body = await request.json()
+    if body.get('all'):
+        running = [j for j in JOBS.values() if j['status'] == 'running']
+        if not running:
+            return web.json_response({'ok': False, 'reason': 'очередь пуста'})
+        now = time.time()
+        for job in running:
+            job['cancelling'] = True
+            job['status'] = 'cancelled'
+            job['finished'] = now
+        try:
+            async with aiohttp.ClientSession() as session:
+                # прервать текущую и очистить очередь ComfyUI целиком:
+                # все задачи этой сессии отменяются, других клиентов у сервера нет
+                async with session.post(f'{COMFY_URL}/interrupt'):
+                    pass
+                async with session.post(f'{COMFY_URL}/queue', json={'clear': True}):
+                    pass
+        except aiohttp.ClientError:
+            pass
+        return web.json_response({'ok': True, 'count': len(running)})
     job = JOBS.get(body.get('job', ''))
     if not job:
         raise web.HTTPNotFound(text='Нет такой задачи')
@@ -1953,6 +1973,7 @@ img.wide { width:420px; border-radius:6px;
     <button class="qtab active" id="tabQueue">🕐 Очередь <span class="cnt zero" id="cntQueue">0</span></button>
     <button class="qtab" id="tabDone">✓ Готово <span class="cnt zero" id="cntDone">0</span></button>
     <span class="spacer"></span>
+    <button class="btn-cancel hidden" id="btnCancelAll" title="Прервать текущую и убрать все задачи из очереди">⏹ Отменить все</button>
     <button class="btn-ghost" id="btnClear">🗑 Очистить завершённые</button>
   </div>
   <div id="queueList"></div>
@@ -3066,6 +3087,14 @@ function syncTabs() {
 $('tabQueue').onclick = () => { tab = 'queue'; syncTabs(); renderJobs(); };
 $('tabDone').onclick = () => { tab = 'done'; syncTabs(); renderJobs(); };
 $('btnClear').onclick = async () => { await api('/api/clear', {method:'POST'}); renderJobs(); };
+$('btnCancelAll').onclick = async () => {
+  const n = lastJobs.filter(j => j.status === 'running').length;
+  if (!n) return;
+  if (!confirm('Отменить все задачи в очереди (' + n + ')? Текущая будет прервана, остальные убраны из очереди.')) return;
+  try { await api('/api/cancel', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({all: true})}); }
+  catch (e) { alert(e.message); }
+  pollJobs();
+};
 
 let lastJobs = [];
 let lastDoneCount = -1;
@@ -3122,6 +3151,7 @@ function renderJobs() {
   const finished = lastJobs.filter(j => j.status !== 'running');
   $('cntQueue').textContent = active.length;
   $('cntQueue').classList.toggle('zero', !active.length);
+  $('btnCancelAll').classList.toggle('hidden', !active.length);
   $('cntDone').textContent = finished.length;
   $('cntDone').classList.toggle('zero', !finished.length);
   const list = tab === 'queue' ? active : finished;
