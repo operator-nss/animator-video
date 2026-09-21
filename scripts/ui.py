@@ -774,14 +774,27 @@ async def handle_server_info(request):
         pass
     return web.json_response(info)
 
+def _zip_tmp_path():
+    fd, tmp = tempfile.mkstemp(suffix='.zip', dir=str(ROOT/'outputs'))
+    os.close(fd)
+    return tmp
+
+async def _delayed_zip_cleanup(paths, delay=1800):
+    """Временные ZIP удаляются через полчаса — хватит даже на медленную докачку."""
+    await asyncio.sleep(delay)
+    for p in paths:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
 async def handle_run_zip(request):
     name = request.query.get('run', '')
     target = run_dir_of(name)
     if target is None:
         raise web.HTTPNotFound(text='Прогон не найден')
     target = Path(target)
-    fd, tmp = tempfile.mkstemp(suffix='.zip', dir=str(ROOT/'outputs'))
-    os.close(fd)
+    tmp = _zip_tmp_path()
     try:
         with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as zf:
             for path in sorted(target.rglob('*')):
@@ -789,6 +802,33 @@ async def handle_run_zip(request):
                     zf.write(path, path.relative_to(target.parent))
         resp = web.FileResponse(tmp)
         resp.headers['Content-Disposition'] = f'attachment; filename="{target.name}.zip"'
+        asyncio.create_task(_delayed_zip_cleanup([tmp]))
+        return resp
+    except Exception:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+async def handle_fav_zip(request):
+    """ZIP всех прогонов, помеченных ♥ (каждый — своей папкой: mp4, кадры, reference, JSON)."""
+    dirs = []
+    for e in load_registry():
+        d = Path(e['dir'])
+        if e.get('fav') and d.is_dir() and d not in dirs:
+            dirs.append(d)
+    if not dirs:
+        raise web.HTTPBadRequest(text='Нет избранных прогонов — отметьте их ♥ на карточке')
+    dirs.sort(key=lambda d: d.stat().st_mtime)
+    tmp = _zip_tmp_path()
+    try:
+        with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as zf:
+            for target in dirs:
+                for path in sorted(target.rglob('*')):
+                    if path.is_file():
+                        zf.write(path, path.relative_to(target.parent))
+        resp = web.FileResponse(tmp)
+        resp.headers['Content-Disposition'] = f'attachment; filename="favorites-{len(dirs)}.zip"'
+        asyncio.create_task(_delayed_zip_cleanup([tmp]))
         return resp
     except Exception:
         if os.path.exists(tmp):
@@ -1982,6 +2022,7 @@ img.wide { width:420px; border-radius:6px;
 <div class="res-head">
   <h2 id="resTitle">Последние результаты</h2>
   <button class="linkish hidden" id="chatBack">← все чаты проекта</button>
+  <button class="linkish hidden" id="favZip" title="Скачать одним архивом все прогоны, помеченные ♥ (каждый — своя папка с mp4, кадрами и JSON)">⬇ Избранное · ZIP</button>
   <button class="linkish" id="showAll">Показать все →</button>
 </div>
 <div class="grid" id="resGrid"></div>
@@ -2102,7 +2143,7 @@ img.wide { width:420px; border-radius:6px;
       <li>«Промпты» (для «Своего описания»): каждому промпту можно дать название — например, «выпад мечом»; оно видно в очереди и на карточке прогона.</li>
       <li>Генерация занимает 1–2 минуты; прогресс виден в очереди.</li>
       <li>В результатах: наведите мышь на карточку — видео заиграет прямо в ней (убрали мышь — остановилось); клик открывает большой плеер, ↻ — повторить с теми же настройками.</li>
-      <li>♥ в правом верхнем углу карточки — избранное: повторный клик убирает отметку.</li>
+      <li>♥ в правом верхнем углу карточки — избранное: повторный клик убирает отметку; «⬇ Избранное (N) · ZIP» в шапке результатов скачивает все отмеченные прогоны одним архивом.</li>
       <li>Клик по чату (слева или по заголовку в результатах) показывает генерации только этого чата; «← все чаты проекта» возвращает полный список.</li>
       <li>🗑 в меню карточки (⋯) удаляет один прогон, 🗑 у заголовка чата — все прогоны чата сразу, «♥🗑» рядом — все, кроме избранного. Файлы удаляются с диска.</li>
       <li>«Игровой цикл…» в меню карточки — подобрать зацикленный диапазон и экспортировать прозрачные кадры и атлас.</li>
@@ -2227,6 +2268,17 @@ function downloadZip(run) {
       setTimeout(() => URL.revokeObjectURL(a.href), 8000); })
     .catch(e => alert('Не удалось скачать ZIP: ' + e.message));
 }
+$('favZip').onclick = () => {
+  fetch(BASE + '/api/fav-zip', {headers: authToken ? {'X-Auth': authToken} : {}})
+    .then(r => { if (!r.ok) return r.text().then(t => { throw new Error(t || ('HTTP ' + r.status)); });
+      const cd = r.headers.get('Content-Disposition') || '';
+      const m = cd.match(/filename="?([^";]+)"?/);
+      return Promise.all([r.blob(), m ? m[1] : 'favorites.zip']); })
+    .then(([b, name]) => { const a = document.createElement('a'); a.href = URL.createObjectURL(b);
+      a.download = name; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 8000); })
+    .catch(e => alert('Не удалось собрать архив: ' + e.message));
+};
 function openFolder(path) {
   if (REMOTE) { downloadZip(runNameOf(path)); return; }
   api('/api/open', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ path }) })
@@ -2529,6 +2581,9 @@ function renderRuns() {
   $('resTitle').textContent = viewAllChats ? 'Последние результаты · все проекты'
     : focusChat ? 'Последние результаты · ' + focusChat.name : 'Последние результаты';
   $('chatBack').classList.toggle('hidden', !focusChat);
+  const favAll = lastRuns.filter(r => r.fav).length;
+  $('favZip').classList.toggle('hidden', !favAll);
+  $('favZip').textContent = favAll ? '⬇ Избранное (' + favAll + ') · ZIP' : '⬇ Избранное · ZIP';
   let html = '';
   for (const proj of projs) {
     if (viewAllChats) html += `<div class="projlabel">${esc(proj.name)}</div>`;
@@ -3559,6 +3614,7 @@ def main():
     app.router.add_post('/api/pin/rotate', handle_pin_rotate)
     app.router.add_post('/api/scan', handle_scan)
     app.router.add_get('/api/run-zip', handle_run_zip)
+    app.router.add_get('/api/fav-zip', handle_fav_zip)
     app.router.add_get('/api/readiness', handle_readiness)
     app.router.add_post('/api/setup/run', handle_setup_run)
     app.router.add_get('/api/setup/status', handle_setup_status)
