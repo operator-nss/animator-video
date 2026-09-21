@@ -533,7 +533,7 @@ def load_registry():
 def save_registry(entries):
     REGISTRY_FILE.write_text(json.dumps(entries, indent=1), encoding='utf-8')
 
-def registry_add(name, directory, project=None, chat=None):
+def registry_add(name, directory, project=None, chat=None, **extra):
     directory = str(Path(directory).resolve())
     entries = load_registry()
     old = next((e for e in entries if Path(e['dir']).resolve() == Path(directory)), {})
@@ -545,6 +545,8 @@ def registry_add(name, directory, project=None, chat=None):
     # сохраняем прочие поля старой записи (избранное и т.п.), обновляя только связь с чатом
     entry = {k: v for k, v in old.items() if k not in ('name', 'dir')}
     entry.update({'name': name, 'dir': directory, 'project': project, 'chat': chat})
+    if any(v for v in extra.values()):
+        entry.update({k: v for k, v in extra.items() if v})
     entries.insert(0, entry)
     # держим первые 200 (свежие в голове): [-200:] отбрасывал бы только что вставленную запись
     save_registry(entries[:200])
@@ -636,6 +638,7 @@ def list_runs():
             'project': reg.get('project'),
             'chat': reg.get('chat'),
             'fav': bool(reg.get('fav')),
+            'prompt_name': reg.get('prompt_name') or '',
             'frames': len(files),
             'mp4': f'{key}\\{mp4.name}' if mp4 else None,
             'reference': f'{key}\\reference_00001_.png',
@@ -704,7 +707,8 @@ async def track_job(job_id, prompt_id, run_name, client_id):
                         job['error'] = f'Прогон остался в outputs: перенос в {target_root} не удался ({exc})'
                     final_dir = final_dir.resolve()
                     (final_dir/'history.json').write_text(json.dumps(entry, indent=2), encoding='utf-8')
-                    registry_add(run_name, final_dir, job.get('project'), job.get('chat'))
+                    registry_add(run_name, final_dir, job.get('project'), job.get('chat'),
+                                 prompt_name=job.get('prompt_name') or '')
                     job['mp4'] = f'{final_dir}\\walk_00001_.mp4'
                     # Анализ цикла не должен ронять завершение задачи: у коротких
                     # и одноразовых клипов кандидатов может не быть вовсе
@@ -970,14 +974,21 @@ async def handle_generate(request):
     if prompts_raw is not None:
         if not isinstance(prompts_raw, list) or not 1 <= len(prompts_raw) <= 20:
             raise web.HTTPBadRequest(text='Промпты: список из 1–20 штук')
-        prompts = []
+        prompts = []       # тексты
+        prompt_names = []  # названия для себя ('' если не задано)
         for p in prompts_raw:
-            t = str(p or '').strip()
+            if isinstance(p, dict):
+                name = str(p.get('name') or '').strip()[:60]
+                t = str(p.get('text') or '').strip()
+            else:
+                name, t = '', str(p or '').strip()
             if not 10 <= len(t) <= 4000:
                 raise web.HTTPBadRequest(text='Каждый промпт: от 10 до 4000 символов')
+            prompt_names.append(name)
             prompts.append(t)
     else:
         prompts = [custom_prompt] if custom_prompt else []
+        prompt_names = [''] * len(prompts)
     try:
         repeats = int(body.get('repeats', 1))
     except (TypeError, ValueError):
@@ -1072,6 +1083,7 @@ async def handle_generate(request):
                 shutil.copy2(source, comfy_input)
                 run_base = f'{source.stem}-{preset}'
                 for p_idx, text in enumerate(prompts or [None]):
+                    p_name = prompt_names[p_idx] if text else ''
                     for r in range(repeats):
                         seed_i = seed + k
                         k += 1
@@ -1098,6 +1110,7 @@ async def handle_generate(request):
                                         'thumb': f'inputs/{source.name}', 'prompt_id': submitted['prompt_id'],
                                         'image_i': img_idx + 1, 'image_n': len(sources),
                                         'prompt_i': p_idx + 1 if text else 0, 'prompt_n': len(prompts),
+                                        'prompt_name': p_name,
                                         'repeat_i': r + 1, 'repeat_n': repeats,
                                         'started': time.time(), 'finished': None, 'cancelling': False}
                         job_ids.append(job_id)
@@ -1753,7 +1766,11 @@ img.wide { width:420px; border-radius:6px;
 .pnum { display:inline-flex; align-items:center; justify-content:center; min-width:22px; height:22px;
   padding:0 6px; background:#16233c; border:1px solid var(--border); border-radius:7px;
   color:#0EA5E9; font-size:12px; font-weight:650; }
-.ptitle { font-size:13px; font-weight:600; color:var(--text); }
+.pnamein { flex:1; min-width:0; background:transparent; border:1px solid transparent; border-radius:7px;
+  color:var(--text); font:inherit; font-size:13.5px; font-weight:600; padding:4px 8px; }
+.pnamein::placeholder { color:var(--muted); font-weight:400; }
+.pnamein:hover { border-color:var(--border); }
+.pnamein:focus { border-color:#0EA5E9; outline:none; background:var(--input); }
 .pdel { margin-left:auto; background:none; border:none; color:var(--muted); font-size:18px; line-height:1;
   padding:0 2px; cursor:pointer; }
 .pdel:hover { color:var(--danger); }
@@ -2061,6 +2078,7 @@ img.wide { width:420px; border-radius:6px;
     <ul>
       <li>Перетащите PNG персонажа с прозрачным фоном (или выберите из inputs).</li>
       <li>Выберите пресет анимации, при желании — seed, и нажмите «Добавить в очередь».</li>
+      <li>«Промпты» (для «Своего описания»): каждому промпту можно дать название — например, «выпад мечом»; оно видно в очереди и на карточке прогона.</li>
       <li>Генерация занимает 1–2 минуты; прогресс виден в очереди.</li>
       <li>В результатах: наведите мышь на карточку — видео заиграет прямо в ней (убрали мышь — остановилось); клик открывает большой плеер, ↻ — повторить с теми же настройками.</li>
       <li>♥ в правом верхнем углу карточки — избранное: повторный клик убирает отметку.</li>
@@ -2474,7 +2492,7 @@ function runCard(r) { return `
             </div>
           </div>
         </div>
-        <div class="rmeta">${fmtDate(r.modified)}<br>480×480 · ${r.frames} кадров · ${+((r.fps ?? 24)).toFixed(2)} fps${r.loop ? ' · зациклено' : ''}${r.end ? ' · от→до (' + esc(r.end) + ')' : ''}</div>
+        <div class="rmeta">${r.prompt_name ? '<b style="font-weight:600">' + esc(r.prompt_name) + '</b><br>' : ''}${fmtDate(r.modified)}<br>480×480 · ${r.frames} кадров · ${+((r.fps ?? 24)).toFixed(2)} fps${r.loop ? ' · зациклено' : ''}${r.end ? ' · от→до (' + esc(r.end) + ')' : ''}</div>
         <div class="rbtns">
           ${r.mp4 ? `<button class="btn-primary" data-play="${esc(r.mp4)}|${esc(r.name)}|${esc(r.preset || '')}">▶ Воспроизвести</button>` : ''}
           <button class="btn-re" data-rerun="${esc(r.name)}" ${r.image ? '' : 'disabled title="исходный PNG не найден"'}>↻</button>
@@ -2650,41 +2668,55 @@ function presetChip(p, cls) {
 }
 
 // — несколько промптов: кнопка вместо поля + боковая панель —
+// каждый промпт — {name, text}; name необязательный, чтобы понимать, что где
 let prompts = [];
 try { prompts = JSON.parse(localStorage.getItem('prompts') || '[]'); } catch (e) {}
 if (!Array.isArray(prompts)) prompts = [];
+prompts = prompts.map(p => typeof p === 'string'
+  ? { name: '', text: p }
+  : { name: String((p && p.name) || '').slice(0, 60), text: String((p && p.text) || '') });
 const PROMPT_PH = 'Опишите движение на английском, например: The character slowly draws a sword, swings it twice, then returns to a ready stance…';
+const PROMPT_NAME_PH = 'Название — например, «выпад мечом» (для себя)';
 
 function renderPromptBtn() {
-  const n = prompts.filter(p => (p || '').trim()).length;
+  const n = prompts.filter(p => (p.text || '').trim()).length;
   $('btnPrompts').textContent = n ? 'Промпты · ' + n : 'Промпты';
 }
 function renumberPromptSections() {
   [...$('promptSections').children].forEach((s, i) => { s.querySelector('.pnum').textContent = i + 1; });
 }
-function promptSection(text) {
+function promptSection(item) {
+  item = item || {};
   const sec = document.createElement('div');
   sec.className = 'psec';
   const head = document.createElement('div');
   head.className = 'psec-head';
-  head.innerHTML = '<span class="pnum"></span><span class="ptitle">Промпт</span>' +
+  head.innerHTML = '<span class="pnum"></span>' +
+                   '<input type="text" class="pnamein" maxlength="60" placeholder="' + PROMPT_NAME_PH + '">' +
                    '<button type="button" class="pdel" title="Удалить промпт">×</button>';
+  head.querySelector('.pnamein').value = item.name || '';
   head.querySelector('.pdel').onclick = () => {
     sec.remove();
-    if (!$('promptSections').children.length) $('promptSections').appendChild(promptSection(''));
+    if (!$('promptSections').children.length) $('promptSections').appendChild(promptSection());
     renumberPromptSections();
   };
   const ta = document.createElement('textarea');
   ta.rows = 4;
   ta.placeholder = PROMPT_PH;
-  ta.value = text || '';
+  ta.value = item.text || '';
   sec.append(head, ta);
   return sec;
+}
+function promptItems() {
+  return [...$('promptSections').children].map(s => ({
+    name: (s.querySelector('.pnamein').value || '').trim().slice(0, 60),
+    text: (s.querySelector('textarea').value || '').trim()
+  })).filter(p => p.text);
 }
 function openPromptPanel() {
   const box = $('promptSections');
   box.innerHTML = '';
-  (prompts.length ? prompts : ['']).forEach(t => box.appendChild(promptSection(t)));
+  (prompts.length ? prompts : [{}]).forEach(p => box.appendChild(promptSection(p)));
   renumberPromptSections();
   $('promptWrap').classList.remove('hidden');
   const first = box.querySelector('textarea');
@@ -2693,7 +2725,7 @@ function openPromptPanel() {
 function closePromptPanel() { $('promptWrap').classList.add('hidden'); }
 $('btnPrompts').onclick = openPromptPanel;
 $('promptAdd').onclick = () => {
-  const sec = promptSection('');
+  const sec = promptSection();
   $('promptSections').appendChild(sec);
   renumberPromptSections();
   sec.querySelector('textarea').focus();
@@ -2705,11 +2737,11 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && !$('promptWrap').classList.contains('hidden')) closePromptPanel();
 });
 $('promptSave').onclick = () => {
-  const texts = [...$('promptSections').querySelectorAll('textarea')].map(t => t.value.trim()).filter(Boolean);
-  if (!texts.length) { alert('Добавьте хотя бы один промпт'); return; }
-  if (texts.some(t => t.length < 10)) { alert('Каждый промпт — минимум 10 символов'); return; }
-  if (texts.length > 20) { alert('Максимум 20 промптов за раз'); return; }
-  prompts = texts;
+  const items = promptItems();
+  if (!items.length) { alert('Добавьте хотя бы один промпт'); return; }
+  if (items.some(p => p.text.length < 10)) { alert('Каждый промпт — минимум 10 символов'); return; }
+  if (items.length > 20) { alert('Максимум 20 промптов за раз'); return; }
+  prompts = items;
   localStorage.setItem('prompts', JSON.stringify(prompts));
   renderPromptBtn();
   closePromptPanel();
@@ -3006,8 +3038,8 @@ $('go').onclick = async () => {
   $('go').disabled = true;
   const outdir = $('outDir').value.trim() || 'outputs';
   localStorage.setItem('outDir', outdir);
-  const customTexts = preset === 'custom' ? prompts.map(p => (p || '').trim()).filter(Boolean) : [];
-  if (preset === 'custom' && !customTexts.length) { alert('Нажмите «Промпты» и добавьте хотя бы один промпт'); $('go').disabled = false; return; }
+  const customPrompts = preset === 'custom' ? prompts.filter(p => (p.text || '').trim()) : [];
+  if (preset === 'custom' && !customPrompts.length) { alert('Нажмите «Промпты» и добавьте хотя бы один промпт'); $('go').disabled = false; return; }
   const repeats = Math.min(10, Math.max(1, Math.round(+$('repeatCnt').value || 1)));
   $('repeatCnt').value = repeats;
   localStorage.setItem('repeatCnt', repeats);
@@ -3016,7 +3048,7 @@ $('go').onclick = async () => {
       body: JSON.stringify({ image: batchOn ? undefined : currentImage, images: batchOn ? srcImages : undefined,
                              project: curProject, chat: curChat,
                              seed: $('seedRnd').checked ? Math.floor(Math.random() * 1e8) : (+$('seed').value || 0),
-                             prompts: customTexts.length ? customTexts : undefined,
+                             prompts: customPrompts.length ? customPrompts : undefined,
                              repeats,
                              preset, bg: bgVal, engine,
                              scale: +$('scaleSel').value / 100,
@@ -3098,7 +3130,10 @@ function renderJobs() {
     return;
   }
   $('queueList').innerHTML = list.map(j => {
-    const meta = `${j.length ?? 97} кадров · ${+((j.fps ?? 24)).toFixed(2)} fps${j.engine === 'wan' ? ' · Wan 2.2' : ''}${j.loop ? ' · 🔁' : ''}${j.end ? ' · от→до' : ''}${j.scale && j.scale !== 1 ? ' · масштаб ' + Math.round(j.scale * 100) + '%' : ''}${j.image_n > 1 ? ' · 🖼 ' + j.image_i + '/' + j.image_n : ''}${j.prompt_n > 1 ? ' · промпт ' + j.prompt_i + '/' + j.prompt_n : ''}${j.repeat_n > 1 ? ' · повтор ' + j.repeat_i + '/' + j.repeat_n : ''} · seed: ${j.seed}`;
+    let pLbl = '';
+    if (j.prompt_n > 1) pLbl = ' · промпт ' + j.prompt_i + '/' + j.prompt_n;
+    if (j.prompt_name) pLbl += (pLbl ? ' — ' : ' · ') + esc(j.prompt_name);
+    const meta = `${j.length ?? 97} кадров · ${+((j.fps ?? 24)).toFixed(2)} fps${j.engine === 'wan' ? ' · Wan 2.2' : ''}${j.loop ? ' · 🔁' : ''}${j.end ? ' · от→до' : ''}${j.scale && j.scale !== 1 ? ' · масштаб ' + Math.round(j.scale * 100) + '%' : ''}${j.image_n > 1 ? ' · 🖼 ' + j.image_i + '/' + j.image_n : ''}${pLbl}${j.repeat_n > 1 ? ' · повтор ' + j.repeat_i + '/' + j.repeat_n : ''} · seed: ${j.seed}`;
     const pct = j.progress && j.progress[1] ? Math.round(j.progress[0] / j.progress[1] * 100) : null;
     const elapsed = (Date.now() / 1000 - j.started);
     let stat, bar = '';
