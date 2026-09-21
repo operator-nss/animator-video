@@ -542,7 +542,10 @@ def registry_add(name, directory, project=None, chat=None):
     if chat is None:
         chat = old.get('chat')
     entries = [e for e in entries if Path(e['dir']).resolve() != Path(directory)]
-    entries.insert(0, {'name': name, 'dir': directory, 'project': project, 'chat': chat})
+    # сохраняем прочие поля старой записи (избранное и т.п.), обновляя только связь с чатом
+    entry = {k: v for k, v in old.items() if k not in ('name', 'dir')}
+    entry.update({'name': name, 'dir': directory, 'project': project, 'chat': chat})
+    entries.insert(0, entry)
     # держим первые 200 (свежие в голове): [-200:] отбрасывал бы только что вставленную запись
     save_registry(entries[:200])
 
@@ -632,6 +635,7 @@ def list_runs():
             'dir': key,
             'project': reg.get('project'),
             'chat': reg.get('chat'),
+            'fav': bool(reg.get('fav')),
             'frames': len(files),
             'mp4': f'{key}\\{mp4.name}' if mp4 else None,
             'reference': f'{key}\\reference_00001_.png',
@@ -702,7 +706,12 @@ async def track_job(job_id, prompt_id, run_name, client_id):
                     (final_dir/'history.json').write_text(json.dumps(entry, indent=2), encoding='utf-8')
                     registry_add(run_name, final_dir, job.get('project'), job.get('chat'))
                     job['mp4'] = f'{final_dir}\\walk_00001_.mp4'
-                    job['suggestion'] = await asyncio.to_thread(suggest_loop, frame_files(run_name))
+                    # Анализ цикла не должен ронять завершение задачи: у коротких
+                    # и одноразовых клипов кандидатов может не быть вовсе
+                    try:
+                        job['suggestion'] = await asyncio.to_thread(suggest_loop, frame_files(run_name))
+                    except Exception:
+                        job['suggestion'] = None
                 elif job.get('cancelling'):
                     job['status'] = 'cancelled'
                 else:
@@ -1163,6 +1172,26 @@ async def handle_chat_clear(request):
     deleted, skipped = delete_runs(names)
     return web.json_response({'ok': True, 'deleted': deleted, 'skipped': skipped})
 
+async def handle_fav(request):
+    """♥ на карточке: отметить/снять избранное прогона (живёт в записи реестра)."""
+    body = await request.json()
+    name = str(body.get('run') or '')
+    if not safe_name(name):
+        raise web.HTTPBadRequest(text='Плохое имя прогона')
+    target = run_dir_of(name)
+    if target is None:
+        raise web.HTTPNotFound(text='Прогон не найден')
+    fav = bool(body.get('fav'))
+    entries = load_registry()
+    resolved = Path(target).resolve()
+    entry = next((e for e in entries if e['name'] == name and Path(e['dir']).resolve() == resolved), None)
+    if entry is None:  # прогон нашли сканом outputs — создаём запись, чтобы избранное пережило рестарт
+        entry = {'name': name, 'dir': str(resolved), 'project': None, 'chat': None}
+        entries.insert(0, entry)
+    entry['fav'] = fav
+    save_registry(entries)
+    return web.json_response({'ok': True, 'fav': fav})
+
 async def handle_comfy_status(request):
     try:
         async with aiohttp.ClientSession() as session:
@@ -1181,6 +1210,8 @@ async def handle_loop(request):
     if not files:
         raise web.HTTPNotFound(text='Прогон не найден')
     result = await asyncio.to_thread(suggest_loop, files)
+    if result is None:
+        raise web.HTTPBadRequest(text='Цикл не найден: клип слишком короткий для полного периода')
     start, period = result['start'], result['period']
     d = files[0].parent
     return web.json_response({**result,
@@ -1572,6 +1603,20 @@ select option { background-color:#1a2230; color:#f0f4f8; }
 .rthumb img { width:100%; height:100%; object-fit:contain; }
 .badge { position:absolute; right:8px; bottom:8px; background:rgba(13,17,23,.85); color:var(--text);
   font-size:11.5px; padding:2px 7px; border-radius:6px; }
+.favbtn { position:absolute; top:8px; right:8px; z-index:3; width:30px; height:30px; border-radius:50%;
+  background:rgba(13,17,23,.78); border:1px solid rgba(148,163,184,.25); color:#94a3b8;
+  display:flex; align-items:center; justify-content:center;
+  transition:color .12s ease, border-color .12s ease, transform .1s ease; }
+.favbtn:hover { color:#ff5c7a; border-color:rgba(255,92,122,.45); transform:scale(1.1); }
+.favbtn.on { color:#ff4d6d; border-color:rgba(255,77,109,.5); }
+.favbtn svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:2; }
+.favbtn.on svg { fill:currentColor; }
+.rcard[data-play] { cursor:pointer; }
+.rcard[data-play]:hover { border-color:#34507c; }
+.rcard[data-play] .rthumb::after { content:"▶"; position:absolute; inset:0; z-index:1;
+  display:flex; align-items:center; justify-content:center; font-size:30px; color:#fff;
+  background:rgba(8,12,20,.42); opacity:0; transition:opacity .15s ease; pointer-events:none; }
+.rcard[data-play]:hover .rthumb::after { opacity:1; }
 .rbody { padding:12px; }
 .rtitle-row { display:flex; justify-content:space-between; align-items:center; gap:8px; }
 .rtitle { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -1903,7 +1948,8 @@ img.wide { width:420px; border-radius:6px;
       <li>Перетащите PNG персонажа с прозрачным фоном (или выберите из inputs).</li>
       <li>Выберите пресет анимации, при желании — seed, и нажмите «Добавить в очередь».</li>
       <li>Генерация занимает 1–2 минуты; прогресс виден в очереди.</li>
-      <li>В результатах: ▶ — посмотреть видео, ↻ — повторить с теми же настройками.</li>
+      <li>В результатах: клик по карточке — сразу посмотреть видео, ↻ — повторить с теми же настройками.</li>
+      <li>♥ в правом верхнем углу карточки — избранное: повторный клик убирает отметку.</li>
       <li>Клик по чату (слева или по заголовку в результатах) показывает генерации только этого чата; «← все чаты проекта» возвращает полный список.</li>
       <li>🗑 в меню карточки (⋯) удаляет один прогон, 🗑 у заголовка чата — все прогоны чата сразу. Файлы удаляются с диска.</li>
       <li>«Игровой цикл…» в меню карточки — подобрать зацикленный диапазон и экспортировать прозрачные кадры и атлас.</li>
@@ -2266,9 +2312,10 @@ function fmtDur(frames, fps) {
   const s = frames / (fps || 24);
   return `0:${String(Math.max(1, Math.round(s))).padStart(2, '0')}`;
 }
+const SVG_HEART = '<svg viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>';
 function runCard(r) { return `
-    <div class="rcard">
-      <div class="rthumb">${r.preset ? presetChip(r.preset, 'onthumb') : ''}${(r.loop || r.end) ? `<span class="chip onthumb" style="left:auto;right:8px">${r.loop ? '🔁' : '🎯'}</span>` : ''}<img src="${fileUrl(r.reference)}" loading="lazy" alt=""><span class="badge">${fmtDur(r.frames, r.fps)}</span></div>
+    <div class="rcard"${r.mp4 ? ` data-play="${esc(r.mp4)}|${esc(r.name)}|${esc(r.preset || '')}"` : ''}>
+      <div class="rthumb">${r.preset ? presetChip(r.preset, 'onthumb') : ''}${(r.loop || r.end) ? `<span class="chip onthumb" style="left:auto;right:46px">${r.loop ? '🔁' : '🎯'}</span>` : ''}<img src="${fileUrl(r.reference)}" loading="lazy" alt=""><span class="badge">${fmtDur(r.frames, r.fps)}</span><button class="favbtn${r.fav ? ' on' : ''}" data-fav="${esc(r.name)}" title="${r.fav ? 'Убрать из избранного' : 'Добавить в избранное'}" aria-label="${r.fav ? 'Убрать из избранного' : 'Добавить в избранное'}" aria-pressed="${r.fav ? 'true' : 'false'}">${SVG_HEART}</button></div>
       <div class="rbody">
         <div class="rtitle-row">
           <div class="rtitle" title="${esc(r.name)}">${esc(r.name)}</div>
@@ -2333,6 +2380,22 @@ function bindRunCards() {
   });
   const bind = (sel, fn) => $('resGrid').querySelectorAll(sel).forEach(b => b.onclick = e => { e.stopPropagation(); fn(b); });
   bind('[data-play]', b => { const [mp4, name, p] = b.dataset.play.split('|'); playVideo(name, mp4, p); });
+  bind('[data-fav]', async b => {
+    const run = b.dataset.fav;
+    const on = !b.classList.contains('on');
+    const label = on ? 'Убрать из избранного' : 'Добавить в избранное';
+    b.classList.toggle('on', on); b.title = label; b.setAttribute('aria-label', label);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    try {
+      await api('/api/fav', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({run, fav: on})});
+      const rr = lastRuns.find(x => x.name === run);
+      if (rr) rr.fav = on;
+    } catch (e) {
+      b.classList.toggle('on', !on); b.title = 'Добавить в избранное';
+      alert('Не удалось изменить избранное: ' + e.message);
+    }
+  });
   bind('[data-rerun]', b => rerun(b.dataset.rerun));
   bind('[data-folder]', b => b.dataset.folder && openFolder(b.dataset.folder));
   bind('[data-loop]', b => { const [run, p] = b.dataset.loop.split('|'); selectRun(run, p); });
@@ -3098,6 +3161,7 @@ def main():
     app.router.add_post('/api/shutdown', handle_shutdown)
     app.router.add_post('/api/run-delete', handle_run_delete)
     app.router.add_post('/api/chat-clear', handle_chat_clear)
+    app.router.add_post('/api/fav', handle_fav)
     app.router.add_post('/api/pick-folder', handle_pick_folder)
     app.router.add_get('/api/comfy-status', handle_comfy_status)
     app.router.add_get('/api/runs', handle_runs)

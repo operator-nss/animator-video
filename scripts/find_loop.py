@@ -11,11 +11,12 @@ import numpy as np
 from PIL import Image
 
 def suggest(files, warmup=3, min_period=8, max_period=None):
-    """Return {'period', 'start', 'seam', 'runners'} for lossless frame files."""
+    """Return {'period', 'start', 'seam', 'runners'} for lossless frame files,
+    or None when the clip is too short for any period to fit (e.g. 0.5 s = 13 frames)."""
     if max_period is None:
         max_period = len(files)//2
-    if len(files) < min_period + warmup + 2:
-        raise ValueError('Not enough frames')
+    if len(files) < min_period + warmup + 2 or max_period < min_period:
+        return None
     frames = np.stack([
         np.asarray(Image.open(f).convert('L').resize((96, 96)), dtype=np.float32)
         for f in files
@@ -25,6 +26,8 @@ def suggest(files, warmup=3, min_period=8, max_period=None):
         diffs = np.abs(frames[warmup:-d] - frames[warmup+d:]).mean(axis=(1, 2))
         i = int(diffs.argmin()) + warmup
         candidates.append((float(diffs[i - warmup]), d, i))
+    if not candidates:
+        return None
     candidates.sort()
     seam, period, start = candidates[0]
     return {
@@ -44,6 +47,9 @@ def main():
 
     files = sorted(args.source.glob('frame_*.png'))
     result = suggest(files, args.warmup, args.min_period, args.max_period)
+    if result is None:
+        print('No loop period fits this clip (too few frames for a full cycle)')
+        return
     period, start = result['period'], result['start']
     print(f"best period: {period} frames ({period/24:.2f} s at 24 fps), seam diff {result['seam']:.1f}")
     print(f'suggested export: --start {start} --end {start + period}')
