@@ -810,12 +810,19 @@ async def handle_run_zip(request):
         raise
 
 async def handle_fav_zip(request):
-    """ZIP всех прогонов, помеченных ♥ (каждый — своей папкой: mp4, кадры, reference, JSON)."""
+    """ZIP избранных (♥) прогонов; ?project= и ?chat= сужают до проекта/чата."""
+    project = request.query.get('project') or ''
+    chat = request.query.get('chat') or ''
     dirs = []
     for e in load_registry():
         d = Path(e['dir'])
-        if e.get('fav') and d.is_dir() and d not in dirs:
-            dirs.append(d)
+        if not e.get('fav') or not d.is_dir() or d in dirs:
+            continue
+        if project and e.get('project') != project:
+            continue
+        if chat and e.get('chat') != chat:
+            continue
+        dirs.append(d)
     if not dirs:
         raise web.HTTPBadRequest(text='Нет избранных прогонов — отметьте их ♥ на карточке')
     dirs.sort(key=lambda d: d.stat().st_mtime)
@@ -2268,8 +2275,10 @@ function downloadZip(run) {
       setTimeout(() => URL.revokeObjectURL(a.href), 8000); })
     .catch(e => alert('Не удалось скачать ZIP: ' + e.message));
 }
+let favZipScope = {};   // текущий охват архива избранного: {} | {project} | {project, chat}
 $('favZip').onclick = () => {
-  fetch(BASE + '/api/fav-zip', {headers: authToken ? {'X-Auth': authToken} : {}})
+  const q = new URLSearchParams(favZipScope).toString();
+  fetch(BASE + '/api/fav-zip' + (q ? '?' + q : ''), {headers: authToken ? {'X-Auth': authToken} : {}})
     .then(r => { if (!r.ok) return r.text().then(t => { throw new Error(t || ('HTTP ' + r.status)); });
       const cd = r.headers.get('Content-Disposition') || '';
       const m = cd.match(/filename="?([^";]+)"?/);
@@ -2581,9 +2590,16 @@ function renderRuns() {
   $('resTitle').textContent = viewAllChats ? 'Последние результаты · все проекты'
     : focusChat ? 'Последние результаты · ' + focusChat.name : 'Последние результаты';
   $('chatBack').classList.toggle('hidden', !focusChat);
-  const favAll = lastRuns.filter(r => r.fav).length;
+  // архив избранного соответствует тому, что на экране: чат → чат, проект → проект, «все» → всё
+  favZipScope = viewAllChats ? {} : (focusChat ? {project: curProject, chat: curChat} : {project: curProject});
+  const scopeRuns = viewAllChats ? lastRuns
+    : focusChat ? lastRuns.filter(r => r.project === curProject && r.chat === curChat)
+    : lastRuns.filter(r => r.project === curProject);
+  const favAll = scopeRuns.filter(r => r.fav).length;
+  const scopeLbl = viewAllChats ? '' : focusChat ? ' чата' : ' проекта';
   $('favZip').classList.toggle('hidden', !favAll);
-  $('favZip').textContent = favAll ? '⬇ Избранное (' + favAll + ') · ZIP' : '⬇ Избранное · ZIP';
+  $('favZip').textContent = favAll ? '⬇ Избранное' + scopeLbl + ' (' + favAll + ') · ZIP' : '⬇ Избранное · ZIP';
+  $('favZip').title = 'Скачать одним архивом избранное (' + (viewAllChats ? 'всех проектов' : focusChat ? 'этого чата' : 'этого проекта') + ') — каждый прогон своей папкой с mp4, кадрами и JSON';
   let html = '';
   for (const proj of projs) {
     if (viewAllChats) html += `<div class="projlabel">${esc(proj.name)}</div>`;
