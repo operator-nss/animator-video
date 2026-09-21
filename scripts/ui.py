@@ -1636,6 +1636,13 @@ h1 { font-size:20px; margin:0; }
 .endtitle .note { color:var(--muted); font-weight:400; }
 .checker img { max-width:100%; max-height:320px; object-fit:contain; }
 .checker canvas { max-width:100%; max-height:320px; border-radius:6px; }
+.bgrid-preview { display:grid; gap:6px; width:100%; max-width:320px; margin:0 auto; }
+.bgrid-preview canvas { width:100%; height:auto; border-radius:6px; display:block; }
+.bgrid-cell { position:relative; }
+.bgrid-del { position:absolute; top:4px; right:4px; width:24px; height:24px; border-radius:7px;
+  background:rgba(13,17,23,.85); border:none; color:var(--text); font-size:15px; line-height:1;
+  cursor:pointer; display:flex; align-items:center; justify-content:center; }
+.bgrid-del:hover { color:#ff8b8f; background:rgba(40,15,18,.92); }
 .checker .hint { color:var(--muted); text-align:center; padding:20px; line-height:1.5; }
 .checker .close { position:absolute; top:8px; right:8px; width:26px; height:26px; border-radius:50%;
   background:rgba(13,17,23,.8); color:var(--muted); display:flex; align-items:center; justify-content:center; }
@@ -1977,6 +1984,7 @@ img.wide { width:420px; border-radius:6px;
     <div class="checker" id="drop">
       <div class="hint" id="dropHint">Перетащите PNG персонажа<br>с прозрачным фоном<br>или кликните для выбора</div>
       <canvas id="charCanvas" width="480" height="480" class="hidden" title="Так картинку увидит модель"></canvas>
+      <div class="bgrid-preview hidden" id="batchPreview"></div>
       <button class="close hidden" id="charClear" title="Убрать">×</button>
     </div>
     <input type="file" id="file" accept="image/png" class="hidden">
@@ -2193,6 +2201,7 @@ img.wide { width:420px; border-radius:6px;
     <ul>
       <li>Перетащите PNG персонажа с прозрачным фоном (или выберите из inputs).</li>
       <li>Кнопка «⟨» справа от заголовка «Проекты» сворачивает левую панель в узкую полоску (стрелка «⟩» разворачивает обратно); состояние запоминается.</li>
+      <li>«➕ Добавить несколько изображений» — пакетный режим: превью делится на все загруженные картинки (2 → две рядом, 3–4 → 2×2, 5–9 → 3×3), каждая показывается так, как её увидит модель; «×» на картинке убирает её из пакета; генерация идёт по каждой.</li>
       <li>Пока сервер выполняет ваш запрос (загрузка файла, архив, поиск цикла, экспорт…), экран прикрывается плашкой «Обработка…» и блокируется — это нормально, дождитесь окончания.</li>
       <li>Выберите пресет анимации, при желании — seed, и нажмите «Добавить в очередь».</li>
       <li>«Промпты» (для «Своего описания»): каждому промпту можно дать название — например, «выпад мечом»; оно видно в очереди и на карточке прогона. Чекбокс слева от номера включает промпт в генерацию — снятый остаётся в списке (потускнеет), но видео по нему не делается; кнопка показывает «Промпты · 2/5».</li>
@@ -2965,6 +2974,7 @@ function renderBatchRow() {
   $('btnBatch').textContent = n ? '🖼 Изображений: ' + n + ' — изменить' : '➕ Добавить несколько изображений';
   $('btnBatch').title = n ? 'Пакетный режим: по одному видео на каждое изображение × каждый промпт' : '';
   $('batchClear').classList.toggle('hidden', !n);
+  drawChar();   // превью: сетка из N картинок или возврат к одиночному
   updateGoEnabled();
 }
 function renderBatchGrid() {
@@ -3056,23 +3066,78 @@ $('batchFile').onchange = e => { uploadBatchFiles(e.target.files); e.target.valu
 $('batchDrop').ondragover = e => { e.preventDefault(); $('batchDrop').classList.add('hover'); };
 $('batchDrop').ondragleave = () => $('batchDrop').classList.remove('hover');
 $('batchDrop').ondrop = e => { e.preventDefault(); $('batchDrop').classList.remove('hover'); uploadBatchFiles(e.dataTransfer.files); };
-renderBatchRow();
 
 const CHROMA_HEX = { green:'#00ff00', blue:'#0000ff', magenta:'#ff00ff' };
 const charSrc = new Image();
 charSrc.onload = drawChar;
 // Mirrors generate.py: fit into 448, apply the zoom slider, center on the 480 canvas
-function drawChar() {
-  const cv = $('charCanvas');
-  if (!currentImage || !charSrc.naturalWidth) { cv.classList.add('hidden'); return; }
-  cv.classList.remove('hidden');
+function drawCharToCanvas(cv, img) {
   const ctx = cv.getContext('2d');
   ctx.fillStyle = CHROMA_HEX[bgVal];
   ctx.fillRect(0, 0, cv.width, cv.height);
-  const k = Math.min(448 / charSrc.naturalWidth, 448 / charSrc.naturalHeight) * (+$('scaleSel').value / 100);
-  const w = Math.min(cv.width, Math.max(1, Math.round(charSrc.naturalWidth * k)));
-  const h = Math.min(cv.height, Math.max(1, Math.round(charSrc.naturalHeight * k)));
-  ctx.drawImage(charSrc, Math.round((cv.width - w) / 2), Math.round((cv.height - h) / 2), w, h);
+  if (!img || !img.naturalWidth) return;
+  const k = Math.min(448 / img.naturalWidth, 448 / img.naturalHeight) * (+$('scaleSel').value / 100);
+  const w = Math.min(cv.width, Math.max(1, Math.round(img.naturalWidth * k)));
+  const h = Math.min(cv.height, Math.max(1, Math.round(img.naturalHeight * k)));
+  ctx.drawImage(img, Math.round((cv.width - w) / 2), Math.round((cv.height - h) / 2), w, h);
+}
+const batchImgs = {};   // кэш картинок для сетки превью: имя → Image
+function drawBatchPreview() {
+  const names = batchImages.filter(Boolean);
+  const grid = $('batchPreview');
+  grid.classList.toggle('hidden', !names.length);
+  if (!names.length) return;
+  $('charCanvas').classList.add('hidden');
+  $('charClear').classList.add('hidden');
+  $('dropHint').classList.add('hidden');
+  const cols = names.length === 1 ? 1 : names.length <= 4 ? 2 : names.length <= 9 ? 3 : 4;
+  grid.style.gridTemplateColumns = 'repeat(' + cols + ',1fr)';
+  grid.innerHTML = '';
+  names.forEach(name => {
+    const cell = document.createElement('div');
+    cell.className = 'bgrid-cell';
+    const cv = document.createElement('canvas');
+    cv.width = 480; cv.height = 480;
+    cv.title = name + ' — так картинку увидит модель';
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'bgrid-del';
+    del.title = 'Убрать ' + name;
+    del.setAttribute('aria-label', 'Убрать ' + name);
+    del.textContent = '×';
+    del.onclick = e => {
+      e.stopPropagation();   // не открывать выбор файла из клика по превью-зоне
+      batchImages = batchImages.filter(x => x !== name);
+      if (batchImages.filter(Boolean).length) localStorage.setItem('batchImages', JSON.stringify(batchImages));
+      else localStorage.removeItem('batchImages');
+      renderBatchRow();
+    };
+    cell.append(cv, del);
+    grid.appendChild(cell);
+    let img = batchImgs[name];
+    if (img && img.complete && img.naturalWidth) drawCharToCanvas(cv, img);
+    else {
+      drawCharToCanvas(cv, null);   // сразу залить хромакей-фон
+      if (!img) {
+        img = new Image();
+        batchImgs[name] = img;
+        img.onload = drawBatchPreview;   // по загрузке перерисовать всю сетку из кэша
+        img.src = fileUrl('inputs/' + name);
+      }
+    }
+  });
+}
+function drawChar() {
+  if (batchImages.filter(Boolean).length) { drawBatchPreview(); return; }
+  $('batchPreview').classList.add('hidden');
+  const cv = $('charCanvas');
+  if (!currentImage || !charSrc.naturalWidth) {
+    cv.classList.add('hidden');
+    if (!currentImage) $('dropHint').classList.remove('hidden');
+    return;
+  }
+  cv.classList.remove('hidden');
+  drawCharToCanvas(cv, charSrc);
 }
 
 function setImage(name) {
@@ -3088,6 +3153,7 @@ function setImage(name) {
     $('dropHint').classList.remove('hidden');
     $('existing').value = '';
   }
+  drawChar();   // в пакетном режиме превью остаётся сеткой
   updateGoEnabled();
 }
 $('drop').onclick = e => { if (e.target.id !== 'charClear') $('file').click(); };
@@ -3154,6 +3220,7 @@ $('bgSeg').querySelectorAll('button').forEach(b => b.onclick = () => {
   $('bgSeg').querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b));
   drawChar();
 });
+renderBatchRow();   // здесь bgVal уже объявлен: превью сразу строится по localStorage
 function bindRange(el, badge, fmt) {
   const upd = () => {
     const pct = (el.value - el.min) / Math.max(el.max - el.min, 1) * 100;
