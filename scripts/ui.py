@@ -1644,8 +1644,10 @@ h1 { font-size:20px; margin:0; }
   cursor:pointer; display:flex; align-items:center; justify-content:center; }
 .bgrid-del:hover { color:#ff8b8f; background:rgba(40,15,18,.92); }
 .checker .hint { color:var(--muted); text-align:center; padding:20px; line-height:1.5; }
-.checker .close { position:absolute; top:8px; right:8px; width:26px; height:26px; border-radius:50%;
-  background:rgba(13,17,23,.8); color:var(--muted); display:flex; align-items:center; justify-content:center; }
+.checker .close { position:absolute; top:8px; right:8px; width:28px; height:28px; border-radius:8px;
+  background:rgba(13,17,23,.85); border:none; color:var(--text); font-size:16px; line-height:1;
+  cursor:pointer; display:flex; align-items:center; justify-content:center; }
+.checker .close:hover { color:#ff8b8f; background:rgba(40,15,18,.92); }
 .btn-outlined { background:var(--panel2); border:1px solid var(--border); color:var(--text);
   padding:9px 12px; width:100%; }
 .btn-outlined:hover { border-color:var(--accent); }
@@ -1996,8 +1998,7 @@ img.wide { width:420px; border-radius:6px;
       <div class="srow"><span class="sname">масштаб персонажа</span><span class="sval" id="scaleVal">100%</span></div>
       <input type="range" id="scaleSel" min="40" max="110" step="1" value="100">
     </div>
-    <div class="note" style="font-size:12px;line-height:1.4;margin-top:-4px">уменьшите, если анимация не помещается в кадр — по краям появится запас фона</div>
-    <button class="btn-outlined" id="btnReplace">🖼 Заменить изображение</button>
+    <div class="note" style="font-size:12px;line-height:1.4;margin-top:-4px">уменьшите, если анимация не помещается в кадр — по краям появится запас фона; перетащите другой PNG на превью, чтобы заменить картинку</div>
     <select id="existing"><option value="">…или выбрать из готовых в inputs</option></select>
     <div class="endtitle">последний кадр <span class="note">(опционально — анимация «от → до»: шипы, двери, сундуки)</span></div>
     <div class="checker end" id="endDrop">
@@ -2199,7 +2200,7 @@ img.wide { width:420px; border-radius:6px;
     <button class="mclose" data-close>×</button>
     <h3>Как пользоваться</h3>
     <ul>
-      <li>Перетащите PNG персонажа с прозрачным фоном (или выберите из inputs).</li>
+      <li>Перетащите PNG персонажа с прозрачным фоном (или кликните по превью / выберите из inputs). «×» на превью убирает картинку; перетащенная новая — заменяет её (в пакетном режиме — добавляется в пакет).</li>
       <li>Кнопка «⟨» справа от заголовка «Проекты» сворачивает левую панель в узкую полоску (стрелка «⟩» разворачивает обратно); состояние запоминается.</li>
       <li>«➕ Добавить несколько изображений» — пакетный режим: превью делится на все загруженные картинки (2 → две рядом, 3–4 → 2×2, 5–9 → 3×3), каждая показывается так, как её увидит модель; «×» на картинке убирает её из пакета; генерация идёт по каждой.</li>
       <li>Пока сервер выполняет ваш запрос (загрузка файла, архив, поиск цикла, экспорт…), экран прикрывается плашкой «Обработка…» и блокируется — это нормально, дождитесь окончания.</li>
@@ -3008,7 +3009,9 @@ function renderBatchGrid() {
     : 'Перетащите изображения сюда<br>или кликните для выбора';
 }
 function openImgPanel() {
-  batchDraft = batchImages.filter(Boolean).slice();
+  const batch = batchImages.filter(Boolean);
+  // пустой пакет, но одиночная картинка уже загружена — начать панель с неё
+  batchDraft = (batch.length ? batch : (currentImage ? [currentImage] : [])).slice();
   renderBatchGrid();
   $('imgWrap').classList.remove('hidden');
 }
@@ -3157,12 +3160,24 @@ function setImage(name) {
   updateGoEnabled();
 }
 $('drop').onclick = e => { if (e.target.id !== 'charClear') $('file').click(); };
-$('btnReplace').onclick = () => $('file').click();
 $('charClear').onclick = e => { e.stopPropagation(); setImage(null); };
 $('file').onchange = e => e.target.files[0] && upload(e.target.files[0]);
 $('drop').ondragover = e => { e.preventDefault(); $('drop').classList.add('hover'); };
 $('drop').ondragleave = () => $('drop').classList.remove('hover');
-$('drop').ondrop = e => { e.preventDefault(); $('drop').classList.remove('hover'); upload(e.dataTransfer.files[0]); };
+// перетаскивание на превью: одиночный режим — замена, пакетный — добавить в пакет
+async function dropOnPreview(file) {
+  if (!file) return;
+  if (!batchImages.filter(Boolean).length) { upload(file); return; }
+  if (!/\.(png|jpe?g|webp)$/i.test(file.name)) { alert('Нужен PNG/JPG/JPEG/WEBP'); return; }
+  const fd = new FormData(); fd.append('file', file);
+  try {
+    const info = await api('/api/upload', { method: 'POST', body: fd, busyLabel: 'Загружаем файл…' });
+    batchImages.push(info.name);
+    localStorage.setItem('batchImages', JSON.stringify(batchImages));
+    renderBatchRow();
+  } catch (e) { alert('Ошибка загрузки: ' + e.message); }
+}
+$('drop').ondrop = e => { e.preventDefault(); $('drop').classList.remove('hover'); dropOnPreview(e.dataTransfer.files[0]); };
 $('existing').onchange = () => setImage($('existing').value || null);
 
 function setEndImage(name) {
