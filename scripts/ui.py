@@ -1110,8 +1110,8 @@ async def handle_generate(request):
         repeats = int(body.get('repeats', 1))
     except (TypeError, ValueError):
         raise web.HTTPBadRequest(text='Число генераций должно быть целым')
-    if not 1 <= repeats <= 10:
-        raise web.HTTPBadRequest(text='Число генераций: от 1 до 10')
+    if not 1 <= repeats <= 50:
+        raise web.HTTPBadRequest(text='Число генераций: от 1 до 50')
     length = int(body.get('length', 97))
     fps = round(float(body.get('fps', 24)), 3)
     loop = bool(body.get('loop', False))
@@ -2140,7 +2140,7 @@ img.wide { width:420px; border-radius:6px;
           <label class="chkrow"><input type="checkbox" id="seedRnd" checked> случайный</label>
         </span></label>
       <label class="field" title="Столько видео сделать на каждый промпт: 5 промптов × 5 = 25 видео">генераций
-        <input id="repeatCnt" type="number" min="1" max="10" step="1" value="1" style="width:70px"></label>
+        <input id="repeatCnt" type="number" min="1" max="50" step="1" value="1" style="width:70px"></label>
       <button class="btn-primary" id="go" disabled>▶ Добавить в очередь</button>
     </div>
     <div class="form-row">
@@ -3545,7 +3545,7 @@ $('go').onclick = async () => {
     alert(prompts.length ? 'Все промпты отключены — включите хотя бы один чекбоксом в панели «Промпты»' : 'Нажмите «Промпты» и добавьте хотя бы один промпт');
     $('go').disabled = false; return;
   }
-  const repeats = Math.min(10, Math.max(1, Math.round(+$('repeatCnt').value || 1)));
+  const repeats = Math.min(50, Math.max(1, Math.round(+$('repeatCnt').value || 1)));
   $('repeatCnt').value = repeats;
   localStorage.setItem('repeatCnt', repeats);
   try {
