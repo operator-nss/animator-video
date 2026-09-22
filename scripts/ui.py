@@ -608,6 +608,13 @@ def run_info(d):
             if tail.isdigit():
                 seed = int(tail)
             break
+    if preset is None and '-custom-' in name:
+        # «Своё описание»: файла-пресета нет, поэтому в PRESETS его тоже нет —
+        # метим по имени прогона, иначе карточка без чипа, а «↻» шлёт preset=walk
+        preset = 'custom'
+        tail = name.rsplit('-custom-', 1)[1]
+        if tail.isdigit():
+            seed = int(tail)
     wf = d/'workflow-api.json'
     info = {}
     if wf.is_file():
@@ -2293,7 +2300,7 @@ img.wide { width:420px; border-radius:6px;
       <li>Выберите пресет анимации, при желании — seed, и нажмите «Добавить в очередь».</li>
       <li>«Промпты» (для «Своего описания»): каждому промпту можно дать название — например, «выпад мечом»; оно видно в очереди и на карточке прогона. Чекбокс слева от номера включает промпт в генерацию — снятый остаётся в списке (потускнеет), но видео по нему не делается; кнопка показывает «Промпты · 2/5».</li>
       <li>Генерация занимает 1–2 минуты; прогресс виден в очереди.</li>
-      <li>В результатах: наведите мышь на карточку — видео заиграет прямо в ней (убрали мышь — остановилось); клик открывает большой плеер, ↻ — повторить с теми же настройками.</li>
+      <li>В результатах: наведите мышь на карточку — видео заиграет прямо в ней (убрали мышь — остановилось); клик открывает большой плеер, ↻ — повторить с теми же настройками. Наверху карточки — метка: у пресетов своя («🏃 Бег», «💀 Смерть»…), у «Своего описания» — первые два слова промпта («✍️ Sword draw»), наведите на неё, чтобы увидеть весь промпт.</li>
       <li>♥ в правом верхнем углу карточки — избранное: повторный клик убирает отметку; «⬇ Избранное (N) · ZIP» в шапке результатов скачивает все отмеченные прогоны одним архивом.</li>
       <li>Клик по чату (слева или по заголовку в результатах) показывает генерации только этого чата; «← все чаты проекта» возвращает полный список.</li>
       <li>Референсы у каждого чата свои: переключение чата подставляет его картинку/пакет в превью, загрузка новой — запоминается за открытым чатом.</li>
@@ -2843,9 +2850,23 @@ function fmtDur(frames, fps) {
   return `0:${String(Math.max(1, Math.round(s))).padStart(2, '0')}`;
 }
 const SVG_HEART = '<svg viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>';
+// верхний чип карточки: пресеты — как обычно («🏃 Бег», «💀 Смерть»…),
+// «Своё описание» — первые 2 слова промпта, чтобы карточку можно было узнать с одного взгляда
+function thumbChip(r) {
+  if (r.preset === 'custom' && r.prompt) {
+    const w = r.prompt.trim().split(/\s+/).filter(Boolean);
+    let lead = w.slice(0, 2).join(' ');
+    if (lead) {
+      if (lead.length > 26) lead = lead.slice(0, 25).trimEnd() + '…';
+      lead = lead.charAt(0).toUpperCase() + lead.slice(1);
+      return `<span class="chip onthumb" title="${r.prompt_name ? esc(r.prompt_name) + ' &#10;' : ''}${esc(r.prompt)}">✍️ ${esc(lead)}</span>`;
+    }
+  }
+  return r.preset ? presetChip(r.preset, 'onthumb') : '';
+}
 function runCard(r) { return `
     <div class="rcard" data-run="${esc(r.name)}"${r.mp4 ? ` data-play="${esc(r.mp4)}|${esc(r.name)}|${esc(r.preset || '')}"` : ''}>
-      <div class="rthumb">${r.preset ? presetChip(r.preset, 'onthumb') : ''}${(r.loop || r.end) ? `<span class="chip onthumb" style="left:auto;right:46px">${r.loop ? '🔁' : '🎯'}</span>` : ''}<img src="${fileUrl(r.reference)}" loading="lazy" alt=""><span class="badge">${fmtDur(r.frames, r.fps)}</span><button class="favbtn${r.fav ? ' on' : ''}" data-fav="${esc(r.name)}" title="${r.fav ? 'Убрать из избранного' : 'Добавить в избранное'}" aria-label="${r.fav ? 'Убрать из избранного' : 'Добавить в избранное'}" aria-pressed="${r.fav ? 'true' : 'false'}">${SVG_HEART}</button></div>
+      <div class="rthumb">${thumbChip(r)}${(r.loop || r.end) ? `<span class="chip onthumb" style="left:auto;right:46px">${r.loop ? '🔁' : '🎯'}</span>` : ''}<img src="${fileUrl(r.reference)}" loading="lazy" alt=""><span class="badge">${fmtDur(r.frames, r.fps)}</span><button class="favbtn${r.fav ? ' on' : ''}" data-fav="${esc(r.name)}" title="${r.fav ? 'Убрать из избранного' : 'Добавить в избранное'}" aria-label="${r.fav ? 'Убрать из избранного' : 'Добавить в избранное'}" aria-pressed="${r.fav ? 'true' : 'false'}">${SVG_HEART}</button></div>
       <div class="rbody">
         <div class="rtitle-row">
           <div class="rtitle" title="${esc(r.name)}">${esc(r.name)}</div>
