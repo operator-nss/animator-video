@@ -1381,6 +1381,30 @@ async def handle_chat_clear(request):
     deleted, skipped = delete_runs(names)
     return web.json_response({'ok': True, 'deleted': deleted, 'skipped': skipped})
 
+async def handle_run_move(request):
+    """⋯ → «Переместить в чат»: смена принадлежности прогона (файлы остаются на месте)."""
+    body = await request.json()
+    name = str(body.get('run') or '')
+    project, chat = body.get('project'), body.get('chat')
+    if not safe_name(name):
+        raise web.HTTPBadRequest(text='Плохое имя прогона')
+    data = load_projects()
+    if not any(p['id'] == project and any(c['id'] == chat for c in p.get('chats', []))
+               for p in data['projects']):
+        raise web.HTTPBadRequest(text='Проект или чат не найден')
+    entries = load_registry()
+    entry = next((e for e in entries if e['name'] == name), None)
+    if entry is None:
+        target = run_dir_of(name)   # прогон нашли сканом — создаём запись, как это делает ♥
+        if target is None:
+            raise web.HTTPNotFound(text='Прогон не найден')
+        entry = {'name': name, 'dir': str(Path(target).resolve())}
+        entries.insert(0, entry)
+    entry['project'] = project
+    entry['chat'] = chat
+    save_registry(entries)
+    return web.json_response({'ok': True})
+
 async def handle_fav(request):
     """♥ на карточке: отметить/снять избранное прогона (живёт в записи реестра)."""
     body = await request.json()
@@ -1863,6 +1887,9 @@ select option { background-color:#1a2230; color:#f0f4f8; }
   padding:8px 12px; }
 .rmenu-items button:hover { background:var(--panel); }
 .rmenu-items button.delitem { color:var(--danger); }
+.citem2.drop { border-color:#2F80FF; background:linear-gradient(90deg, #142747 0%, #1B3764 100%); }
+.chathead.drop h3 { color:#4A91FF; }
+.chathead.drop { outline:2px dashed #2F80FF; outline-offset:3px; border-radius:8px; }
 .rmeta { color:var(--muted); font-size:12.5px; margin:6px 0 10px; line-height:1.45; }
 .rbtns { display:flex; gap:8px; }
 .rbtns .btn-primary { flex:1; padding:8px; font-size:13px; box-shadow:none; }
@@ -2269,6 +2296,8 @@ img.wide { width:420px; border-radius:6px;
       <li>В результатах: наведите мышь на карточку — видео заиграет прямо в ней (убрали мышь — остановилось); клик открывает большой плеер, ↻ — повторить с теми же настройками.</li>
       <li>♥ в правом верхнем углу карточки — избранное: повторный клик убирает отметку; «⬇ Избранное (N) · ZIP» в шапке результатов скачивает все отмеченные прогоны одним архивом.</li>
       <li>Клик по чату (слева или по заголовку в результатах) показывает генерации только этого чата; «← все чаты проекта» возвращает полный список.</li>
+      <li>Референсы у каждого чата свои: переключение чата подставляет его картинку/пакет в превью, загрузка новой — запоминается за открытым чатом.</li>
+      <li>Карточку прогона можно перетащить мышью: в чат (слева в панели или на заголовок чата в результатах) — прогон переедет туда; наружу из окна — в папку/на рабочий стол ZIP скачается сам. В Telegram напрямую из браузера файл не перетащить — нажмите «⬇» на карточке: архив упадёт в папку загрузок, оттуда перетащите его в Telegram. Из результатов прогон при этом не исчезает.</li>
       <li>🗑 в меню карточки (⋯) удаляет один прогон, 🗑 у заголовка чата — все прогоны чата сразу, «♥🗑» рядом — все, кроме избранного; у секции «Без проекта» (в «Показать все проекты») — те же кнопки для прогонов без проекта. Файлы удаляются с диска.</li>
       <li>«Игровой цикл…» в меню карточки — подобрать зацикленный диапазон и экспортировать прозрачные кадры и атлас.</li>
       <li>Чекбокс «⏻ выключить ПК после очереди» — компьютер выключится, когда завершится последняя задача; внизу появляется плашка с отсчётом и кнопкой «Отменить».</li>
@@ -2575,6 +2604,7 @@ function renderProjects() {
 }
 
 function renderChats() {
+  syncChatImages();   // смена чата → подставить его референсы
   document.querySelectorAll('.pmenu.open').forEach(m => m.remove());
   const proj = tree.projects.find(p => p.id === curProject);
   const btn = $('chatAdd3');
@@ -2719,6 +2749,88 @@ document.addEventListener('click', e => {
 });
 
 let lastRuns = [];
+let draggedRun = null;   // имя прогона, чью карточку тащат мышью
+async function moveRunTo(project, chat) {
+  if (!draggedRun) return;
+  const name = draggedRun;
+  const r = lastRuns.find(x => x.name === name);
+  if (r && r.project === project && r.chat === chat) return;   // уже там
+  try {
+    await api('/api/run-move', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({run: name, project, chat})});
+    loadRuns();
+  } catch (e) { alert('Не удалось переместить: ' + e.message); }
+}
+const dropMark = el => {
+  document.querySelectorAll('.drop').forEach(x => { if (x !== el) x.classList.remove('drop'); });
+  if (el) el.classList.add('drop');
+};
+// приёмники: чаты слева и заголовки чатов в результатах
+$('chatList').addEventListener('dragover', e => {
+  const row = e.target.closest('.citem2');
+  if (!row || !draggedRun) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  dropMark(row);
+});
+$('chatList').addEventListener('drop', e => {
+  const row = e.target.closest('.citem2');
+  if (!row || !draggedRun) return;
+  e.preventDefault();
+  dropMark(null);
+  moveRunTo(row.dataset.p, row.dataset.c);
+});
+$('resGrid').addEventListener('dragover', e => {
+  const sec = e.target.closest('.chatsec');
+  const head = e.target.closest('.chathead');
+  if (!head || !sec || sec.dataset.unassigned || !draggedRun) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  dropMark(head);
+});
+$('resGrid').addEventListener('drop', e => {
+  const sec = e.target.closest('.chatsec');
+  const head = e.target.closest('.chathead');
+  if (!head || !sec || sec.dataset.unassigned || !draggedRun) return;
+  e.preventDefault();
+  dropMark(null);
+  moveRunTo(sec.dataset.proj, sec.dataset.chat);
+});
+// сброс карточки внутри окна мимо чатов — ничего не делать (наружу работает DownloadURL)
+document.addEventListener('dragover', e => { if (draggedRun) e.preventDefault(); });
+document.addEventListener('drop', e => { if (draggedRun) e.preventDefault(); });
+document.addEventListener('dragend', () => dropMark(null));
+
+// — референсы у каждого чата свои: localStorage «chatImg:проект:чат» —
+let appliedChatKey = null;
+function chatImgKey() { return curProject && curChat ? 'chatImg:' + curProject + ':' + curChat : null; }
+function saveChatImages() {
+  const k = chatImgKey();
+  if (!k) return;
+  localStorage.setItem(k, JSON.stringify({ image: currentImage, images: batchImages.filter(Boolean) }));
+}
+function applyChatImages() {
+  const k = chatImgKey();
+  if (!k) return;
+  // миграция: раньше пакет был один на всех — первый открывшийся чат подхватывает его
+  let seeded = false;
+  for (let i = 0; i < localStorage.length; i++)
+    if ((localStorage.key(i) || '').startsWith('chatImg:')) { seeded = true; break; }
+  if (!seeded) { saveChatImages(); return; }
+  let st = null;
+  try { st = JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) {}
+  batchImages = Array.isArray(st && st.images) ? st.images.filter(Boolean) : [];
+  if (batchImages.length) localStorage.setItem('batchImages', JSON.stringify(batchImages));
+  else localStorage.removeItem('batchImages');
+  setImage(st && st.image ? st.image : null);
+  renderBatchRow();
+}
+function syncChatImages() {   // вызывается из renderChats: применить при смене чата
+  const k = chatImgKey();
+  if (k === appliedChatKey) return;
+  appliedChatKey = k;
+  if (k) applyChatImages();
+}
 async function loadRuns(quiet) {
   try { lastRuns = await api('/api/runs', {quiet}); renderRuns(); renderChats(); } catch (e) {}
 }
@@ -2732,7 +2844,7 @@ function fmtDur(frames, fps) {
 }
 const SVG_HEART = '<svg viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>';
 function runCard(r) { return `
-    <div class="rcard"${r.mp4 ? ` data-play="${esc(r.mp4)}|${esc(r.name)}|${esc(r.preset || '')}"` : ''}>
+    <div class="rcard" data-run="${esc(r.name)}"${r.mp4 ? ` data-play="${esc(r.mp4)}|${esc(r.name)}|${esc(r.preset || '')}"` : ''}>
       <div class="rthumb">${r.preset ? presetChip(r.preset, 'onthumb') : ''}${(r.loop || r.end) ? `<span class="chip onthumb" style="left:auto;right:46px">${r.loop ? '🔁' : '🎯'}</span>` : ''}<img src="${fileUrl(r.reference)}" loading="lazy" alt=""><span class="badge">${fmtDur(r.frames, r.fps)}</span><button class="favbtn${r.fav ? ' on' : ''}" data-fav="${esc(r.name)}" title="${r.fav ? 'Убрать из избранного' : 'Добавить в избранное'}" aria-label="${r.fav ? 'Убрать из избранного' : 'Добавить в избранное'}" aria-pressed="${r.fav ? 'true' : 'false'}">${SVG_HEART}</button></div>
       <div class="rbody">
         <div class="rtitle-row">
@@ -2749,6 +2861,7 @@ function runCard(r) { return `
         <div class="rmeta">${r.prompt_name ? '<b style="font-weight:600">' + esc(r.prompt_name) + '</b><br>' : ''}${fmtDate(r.modified)}<br>480×480 · ${r.frames} кадров · ${+((r.fps ?? 24)).toFixed(2)} fps${r.loop ? ' · зациклено' : ''}${r.end ? ' · от→до (' + esc(r.end) + ')' : ''}</div>
         <div class="rbtns">
           ${r.mp4 ? `<button class="btn-primary" data-play="${esc(r.mp4)}|${esc(r.name)}|${esc(r.preset || '')}">▶ Воспроизвести</button>` : ''}
+          <button class="btn-re" data-zip="${esc(r.name)}" title="Скачать ZIP прогона (mp4, кадры, JSON) — в папку загрузок; оттуда можно перетащить в Telegram">⬇</button>
           <button class="btn-re" data-rerun="${esc(r.name)}" ${r.image ? '' : 'disabled title="исходный PNG не найден"'}>↻</button>
         </div>
       </div>
@@ -2868,6 +2981,29 @@ function bindRunCards() {
     api('/api/run-delete', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({run})})
       .then(() => loadRuns())
       .catch(e => alert('Не удалось удалить: ' + e.message));
+  });
+  bind('[data-zip]', b => {
+    const run = b.dataset.zip;
+    const a = document.createElement('a');
+    a.href = BASE + '/api/run-zip?run=' + encodeURIComponent(run) + (authToken ? '&auth=' + authToken : '');
+    a.download = run + '.zip';
+    document.body.appendChild(a); a.click(); a.remove();
+  });
+  // перетаскивание карточки: в чат — перемещение, наружу (папка/Telegram) — ZIP через DownloadURL
+  $('resGrid').querySelectorAll('.rcard').forEach(c => {
+    c.setAttribute('draggable', 'true');
+    c.addEventListener('dragstart', e => {
+      draggedRun = c.dataset.run;
+      e.dataTransfer.effectAllowed = 'copyMove';
+      e.dataTransfer.setData('text/plain', draggedRun);
+      e.dataTransfer.setData('DownloadURL', 'application/zip:' + draggedRun + '.zip:' +
+        location.origin + BASE + '/api/run-zip?run=' + encodeURIComponent(draggedRun) +
+        (authToken ? '&auth=' + authToken : ''));
+    });
+    c.addEventListener('dragend', () => {
+      draggedRun = null;
+      document.querySelectorAll('.drop').forEach(el => el.classList.remove('drop'));
+    });
   });
   bind('[data-clearchat]', b => {
     const [project, chat] = b.dataset.clearchat.split('|');
@@ -3054,6 +3190,7 @@ function renderBatchRow() {
   $('btnBatch').title = n ? 'Пакетный режим: по одному видео на каждое изображение × каждый промпт' : '';
   $('batchClear').classList.toggle('hidden', !n);
   drawChar();   // превью: сетка из N картинок или возврат к одиночному
+  saveChatImages();   // пакет — в память текущего чата
   updateGoEnabled();
 }
 function renderBatchGrid() {
@@ -3235,6 +3372,7 @@ function setImage(name) {
     $('existing').value = '';
   }
   drawChar();   // в пакетном режиме превью остаётся сеткой
+  saveChatImages();   // референсы — в память текущего чата
   updateGoEnabled();
 }
 $('drop').onclick = e => { if (e.target.id !== 'charClear') $('file').click(); };
@@ -3933,6 +4071,7 @@ def main():
     app.router.add_post('/api/shutdown', handle_shutdown)
     app.router.add_post('/api/run-delete', handle_run_delete)
     app.router.add_post('/api/chat-clear', handle_chat_clear)
+    app.router.add_post('/api/run-move', handle_run_move)
     app.router.add_post('/api/fav', handle_fav)
     app.router.add_post('/api/pick-folder', handle_pick_folder)
     app.router.add_get('/api/comfy-status', handle_comfy_status)
