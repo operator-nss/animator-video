@@ -370,8 +370,12 @@ async def _launch_comfy():
 async def ensure_comfy(wait_seconds=180):
     """ComfyUI должен работать: при необходимости запустить и дождаться готовности."""
     global COMFY_STARTING
-    if await comfy_is_up():
-        return True
+    # занятый ComfyUI (грузит модели) может отвечать /system_stats дольше обычного —
+    # прежде чем считать его упавшим и запускать второй экземпляр, пробуем несколько раз
+    for _ in range(3):
+        if await comfy_is_up(timeout=4):
+            return True
+        await asyncio.sleep(1)
     if not comfy_installed():
         return False
     if not COMFY_STARTING:
@@ -1020,6 +1024,61 @@ async def handle_upload(request):
         raise web.HTTPBadRequest(text='Файл не распознан как изображение (повреждён или переименован из другого формата)')
     return web.json_response({'name': name, 'width': width, 'height': height})
 
+async def submit_jobs_task(specs, end_source, params):
+    """Фоновая постановка задач в ComfyUI: подготовка файлов и POST /prompt по одной.
+    Очередь в UI видна мгновенно; отмена задачи, ещё не ушедшей в ComfyUI, просто пропускает её."""
+    def fail_rest(first_i, message):
+        for i in range(first_i, len(specs)):
+            j = JOBS.get(specs[i]['job_id'])
+            if j and j['status'] == 'running':
+                j.update({'status': 'error', 'error': message, 'finished': time.time()})
+
+    if not await ensure_comfy():
+        fail_rest(0, 'ComfyUI не запускается — подробности в outputs/comfyui-server.err.log')
+        return
+    end_input_name = None
+    if end_source is not None:
+        end_input_name = end_source.name
+        try:
+            await asyncio.to_thread(shutil.copy2, end_source, ROOT/'runtime/ComfyUI/input'/end_input_name)
+        except OSError as exc:
+            fail_rest(0, f'Не удалось подготовить последний кадр: {exc}')
+            return
+    session = aiohttp.ClientSession()
+    try:
+        for i, spec in enumerate(specs):
+            job = JOBS.get(spec['job_id'])
+            if job is None:
+                continue
+            if job['status'] != 'running' or job.get('cancelling'):
+                continue   # отменена, пока не ушла в ComfyUI
+            try:
+                source = Path(spec['source'])
+                comfy_input = ROOT/'runtime/ComfyUI/input'/source.name
+                await asyncio.to_thread(shutil.copy2, source, comfy_input)
+                graph = build_workflow(source.name, spec['prompt'], spec['seed'], spec['run_base'],
+                                       params['bg'], params['length'], params['fps'], params['loop'],
+                                       end_input_name, params['scale'], params['engine'])
+                run_dir = ROOT/'outputs'/spec['run_name']
+                def _write(run_dir=run_dir, graph=graph):
+                    run_dir.mkdir(parents=True, exist_ok=True)
+                    (run_dir/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')
+                await asyncio.to_thread(_write)
+                client_id = uuid.uuid4().hex
+                async with session.post(f'{COMFY_URL}/prompt', json={'prompt': graph, 'client_id': client_id}) as resp:
+                    submitted = await resp.json()
+                if submitted.get('node_errors'):
+                    raise RuntimeError('Валидация не прошла: ' + json.dumps(submitted['node_errors'])[:500])
+                job['prompt_id'] = submitted['prompt_id']
+                asyncio.create_task(track_job(spec['job_id'], submitted['prompt_id'], spec['run_name'], client_id))
+            except aiohttp.ClientConnectorError:
+                fail_rest(i, 'ComfyUI не запущен — выполните .\\start-comfyui.ps1')
+                return
+            except Exception as exc:
+                job.update({'status': 'error', 'error': str(exc), 'finished': time.time()})
+    finally:
+        await session.close()
+
 async def handle_generate(request):
     body = await request.json()
     preset = body.get('preset', 'walk')
@@ -1119,62 +1178,49 @@ async def handle_generate(request):
         missing = ', '.join(wan_missing())
         raise web.HTTPBadRequest(text=f'Веса Wan 2.2 не скачаны ({missing}). '
                                      'Нажмите «Скачать» рядом с выбором движка (~36 ГБ) и дождитесь окончания.')
-    end_input_name = None
-    if end_source:
-        end_input_name = end_source.name
-        shutil.copy2(end_source, ROOT/'runtime/ComfyUI/input'/end_input_name)
     # ComfyUI пишет файлы в outputs/{имя}-{seed} — run_name обязан совпадать с этим путём,
     # поэтому никаких суффиксов движка: engine виден в workflow-api.json и в карточке задачи.
     # Задачи = все изображения × все промпты × повторы; seed каждой — base+k (сквозной счётчик),
-    # чтобы run_name не пересекались; итог = len(sources) * len(prompts) * repeats видео
+    # чтобы run_name не пересекались; итог = len(sources) * len(prompts) * repeats видео.
+    # Задачи создаём сразу — очередь в UI видна мгновенно, а в ComfyUI их отправляет
+    # фоновая submit_jobs_task: запрос не висит, кнопки и прелоадер свободны.
     preset_prompt = None
     if not prompts:
-        preset_prompt = (ROOT/'workflows/prompts'/f'{preset}.txt').read_text(encoding='utf-8').replace('{chroma}', CHROMA_TEXT[bg])
-    if not await ensure_comfy():
-        raise web.HTTPServiceUnavailable(text='ComfyUI не запускается — подробности в outputs/comfyui-server.err.log')
-    job_ids = []
-    try:
-        async with aiohttp.ClientSession() as session:
-            k = 0
-            for img_idx, source in enumerate(sources):
-                comfy_input = ROOT/'runtime/ComfyUI/input'/source.name
-                shutil.copy2(source, comfy_input)
-                run_base = f'{source.stem}-{preset}'
-                for p_idx, text in enumerate(prompts or [None]):
-                    p_name = prompt_names[p_idx] if text else ''
-                    for r in range(repeats):
-                        seed_i = seed + k
-                        k += 1
-                        if text:
-                            prompt = text.replace('{chroma}', CHROMA_TEXT[bg]) + ' ' + CHROMA_TAIL[bg]
-                        else:
-                            prompt = preset_prompt
-                        run_name = f'{run_base}-{seed_i}'
-                        (ROOT/'outputs'/run_name).mkdir(parents=True, exist_ok=True)
-                        graph = build_workflow(comfy_input.name, prompt, seed_i, run_base,
-                                               bg, length, fps, loop, end_input_name, scale, engine)
-                        (ROOT/'outputs'/run_name/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')
-                        client_id = uuid.uuid4().hex
-                        async with session.post(f'{COMFY_URL}/prompt', json={'prompt': graph, 'client_id': client_id}) as resp:
-                            submitted = await resp.json()
-                        if submitted.get('node_errors'):
-                            raise web.HTTPBadRequest(text='Валидация не прошла: ' + json.dumps(submitted['node_errors'])[:500])
-                        job_id = uuid.uuid4().hex[:12]
-                        JOBS[job_id] = {'id': job_id, 'status': 'running', 'node': None, 'error': None, 'progress': None,
-                                        'run': run_name, 'mp4': None, 'suggestion': None, 'queue_pos': None,
-                                        'image': source.name, 'seed': seed_i, 'preset': preset, 'outdir': str(outdir),
-                                        'length': length, 'fps': fps, 'loop': loop, 'end': end_input_name, 'scale': scale,
-                                        'engine': engine, 'project': project, 'chat': chat,
-                                        'thumb': f'inputs/{source.name}', 'prompt_id': submitted['prompt_id'],
-                                        'image_i': img_idx + 1, 'image_n': len(sources),
-                                        'prompt_i': p_idx + 1 if text else 0, 'prompt_n': len(prompts),
-                                        'prompt_name': p_name,
-                                        'repeat_i': r + 1, 'repeat_n': repeats,
-                                        'started': time.time(), 'finished': None, 'cancelling': False}
-                        job_ids.append(job_id)
-                        asyncio.create_task(track_job(job_id, submitted['prompt_id'], run_name, client_id))
-    except aiohttp.ClientConnectorError:
-        raise web.HTTPServiceUnavailable(text='ComfyUI не запущен — выполните .\\start-comfyui.ps1')
+        try:
+            preset_prompt = (ROOT/'workflows/prompts'/f'{preset}.txt').read_text(encoding='utf-8')
+        except OSError:
+            raise web.HTTPBadRequest(text=f'Пресет {preset} не найден')
+        preset_prompt = preset_prompt.replace('{chroma}', CHROMA_TEXT[bg])
+    specs, job_ids = [], []
+    now = time.time()
+    k = 0
+    for img_idx, source in enumerate(sources):
+        run_base = f'{source.stem}-{preset}'
+        for p_idx, text in enumerate(prompts or [None]):
+            p_name = prompt_names[p_idx] if text else ''
+            for r in range(repeats):
+                seed_i = seed + k
+                k += 1
+                run_name = f'{run_base}-{seed_i}'
+                job_id = uuid.uuid4().hex[:12]
+                specs.append({'job_id': job_id, 'source': str(source), 'run_base': run_base,
+                              'run_name': run_name, 'seed': seed_i,
+                              'prompt': (text.replace('{chroma}', CHROMA_TEXT[bg]) + ' ' + CHROMA_TAIL[bg]) if text else preset_prompt})
+                JOBS[job_id] = {'id': job_id, 'status': 'running', 'node': None, 'error': None, 'progress': None,
+                                'run': run_name, 'mp4': None, 'suggestion': None, 'queue_pos': None,
+                                'image': source.name, 'seed': seed_i, 'preset': preset, 'outdir': str(outdir),
+                                'length': length, 'fps': fps, 'loop': loop, 'end': end_source.name if end_source else None,
+                                'scale': scale, 'engine': engine, 'project': project, 'chat': chat,
+                                'thumb': f'inputs/{source.name}', 'prompt_id': None,
+                                'image_i': img_idx + 1, 'image_n': len(sources),
+                                'prompt_i': p_idx + 1 if text else 0, 'prompt_n': len(prompts),
+                                'prompt_name': p_name,
+                                'repeat_i': r + 1, 'repeat_n': repeats,
+                                'started': now, 'finished': None, 'cancelling': False}
+                job_ids.append(job_id)
+    asyncio.create_task(submit_jobs_task(
+        specs, end_source,
+        {'bg': bg, 'length': length, 'fps': fps, 'loop': loop, 'scale': scale, 'engine': engine}))
     return web.json_response({'jobs': job_ids, 'count': len(job_ids)})
 
 async def handle_jobs(request):
@@ -1211,6 +1257,8 @@ async def handle_cancel(request):
     job['cancelling'] = True
     job['status'] = 'cancelled'
     job['finished'] = time.time()
+    if not job.get('prompt_id'):
+        return web.json_response({'ok': True})   # ещё не ушла в ComfyUI — фоновая отправка просто пропустит её
     try:
         async with aiohttp.ClientSession() as session:
             if job.get('queue_pos'):
@@ -1314,13 +1362,22 @@ async def handle_run_delete(request):
 
 async def handle_chat_clear(request):
     body = await request.json()
-    project, chat = body.get('project'), body.get('chat')
-    if not project or not chat:
-        raise web.HTTPBadRequest(text='Нужны project и chat')
     keep_fav = bool(body.get('keep_fav'))
-    names = [e['name'] for e in load_registry()
-             if e.get('project') == project and e.get('chat') == chat
-             and not (keep_fav and e.get('fav'))]
+    if body.get('unassigned'):
+        # прогоны вне любых проектов/чатов — их проект или чат удалён (или создан до проектов);
+        # идём по list_runs(), а не по одному реестру: старые прогоны находятся сканом outputs
+        data = load_projects()
+        known = {(p['id'], c['id']) for p in data['projects'] for c in p.get('chats', [])}
+        names = [r['name'] for r in list_runs()
+                 if (r.get('project'), r.get('chat')) not in known
+                 and not (keep_fav and r.get('fav'))]
+    else:
+        project, chat = body.get('project'), body.get('chat')
+        if not project or not chat:
+            raise web.HTTPBadRequest(text='Нужны project и chat')
+        names = [e['name'] for e in load_registry()
+                 if e.get('project') == project and e.get('chat') == chat
+                 and not (keep_fav and e.get('fav'))]
     deleted, skipped = delete_runs(names)
     return web.json_response({'ok': True, 'deleted': deleted, 'skipped': skipped})
 
@@ -1354,7 +1411,9 @@ async def handle_comfy_status(request):
         return web.json_response({'ok': False})
 
 async def handle_runs(request):
-    return web.json_response(list_runs())
+    # скан папок — тяжёлый синхронный IO: в потоке, чтобы не морозить event loop
+    # (иначе встают все запросы, включая постановку задач в очередь)
+    return web.json_response(await asyncio.to_thread(list_runs))
 
 async def handle_loop(request):
     run = request.query.get('run', '')
@@ -2210,7 +2269,7 @@ img.wide { width:420px; border-radius:6px;
       <li>В результатах: наведите мышь на карточку — видео заиграет прямо в ней (убрали мышь — остановилось); клик открывает большой плеер, ↻ — повторить с теми же настройками.</li>
       <li>♥ в правом верхнем углу карточки — избранное: повторный клик убирает отметку; «⬇ Избранное (N) · ZIP» в шапке результатов скачивает все отмеченные прогоны одним архивом.</li>
       <li>Клик по чату (слева или по заголовку в результатах) показывает генерации только этого чата; «← все чаты проекта» возвращает полный список.</li>
-      <li>🗑 в меню карточки (⋯) удаляет один прогон, 🗑 у заголовка чата — все прогоны чата сразу, «♥🗑» рядом — все, кроме избранного. Файлы удаляются с диска.</li>
+      <li>🗑 в меню карточки (⋯) удаляет один прогон, 🗑 у заголовка чата — все прогоны чата сразу, «♥🗑» рядом — все, кроме избранного; у секции «Без проекта» (в «Показать все проекты») — те же кнопки для прогонов без проекта. Файлы удаляются с диска.</li>
       <li>«Игровой цикл…» в меню карточки — подобрать зацикленный диапазон и экспортировать прозрачные кадры и атлас.</li>
       <li>Чекбокс «⏻ выключить ПК после очереди» — компьютер выключится, когда завершится последняя задача; внизу появляется плашка с отсчётом и кнопкой «Отменить».</li>
     </ul>
@@ -2735,7 +2794,16 @@ function renderRuns() {
   if (viewAllChats) {
     const un = lastRuns.filter(r => !r.project || !r.chat ||
       !tree.projects.some(p => p.id === r.project && p.chats.some(c => c.id === r.chat)));
-    if (un.length) html += `<div class="projlabel">Без проекта</div><div class="chatsec"><div class="chatrow">${un.map(runCard).join('')}</div></div>`;
+    if (un.length) {
+      const favUn = un.filter(r => r.fav).length;
+      html += `<div class="projlabel">Без проекта</div><div class="chatsec" data-unassigned="1">
+        <div class="chathead" title="Прогоны, чей проект или чат удалён (или созданные до проектов)">
+          <span class="cnt2">${un.length}</span>
+          ${favUn && un.length > favUn ? `<button class="chdel keepfav" data-clearun="1" data-keepfav="1" data-cnt="${un.length - favUn}" title="Удалить все прогоны без проекта, кроме избранного (останется ${favUn})"><span style="color:#ff4d6d">♥</span>🗑</button>` : ''}
+          ${un.length ? `<button class="chdel" data-clearun="1" data-cnt="${un.length}" title="Удалить все прогоны без проекта">🗑</button>` : ''}
+        </div>
+        <div class="chatrow">${un.map(runCard).join('')}</div></div>`;
+    }
   }
   $('resGrid').innerHTML = html || '<div class="empty">Создайте проект и чат, затем сгенерируйте первую анимацию</div>';
   bindRunCards();
@@ -2745,6 +2813,7 @@ function bindRunCards() {
   $('resGrid').querySelectorAll('.chathead').forEach(h => h.onclick = async e => {
     if (e.target.closest('.chdel')) return;
     const sec = h.closest('.chatsec');
+    if (sec.dataset.unassigned) return;   // «Без проекта» — не чат, открывать нечего
     curProject = sec.dataset.proj; curChat = sec.dataset.chat; viewAllChats = false; chatFocus = true;
     localStorage.setItem('proj', curProject); localStorage.setItem('chat', curChat);
     renderNav(); renderRuns(); loadRuns();
@@ -2807,6 +2876,15 @@ function bindRunCards() {
     if (!confirm('Удалить ' + what + ' (' + b.dataset.cnt + ' шт.)? Файлы на диске будут удалены безвозвратно.')) return;
     api('/api/chat-clear', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({project, chat, keep_fav: keepFav})})
+      .then(() => { loadRuns(); pollJobs(); })
+      .catch(e => alert('Не удалось удалить: ' + e.message));
+  });
+  bind('[data-clearun]', b => {
+    const keepFav = b.hasAttribute('data-keepfav');
+    const what = keepFav ? 'все прогоны без проекта, кроме избранного' : 'все прогоны без проекта';
+    if (!confirm('Удалить ' + what + ' (' + b.dataset.cnt + ' шт.)? Файлы на диске будут удалены безвозвратно.')) return;
+    api('/api/chat-clear', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({unassigned: true, keep_fav: keepFav})})
       .then(() => { loadRuns(); pollJobs(); })
       .catch(e => alert('Не удалось удалить: ' + e.message));
   });
