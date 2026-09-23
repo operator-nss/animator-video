@@ -640,6 +640,15 @@ def run_info(d):
 
 def list_runs():
     seen, runs = set(), []
+    # реестр читается и резолвится ОДИН раз: поиск по словарю вместо перебора
+    # всех записей на каждую папку outputs (это стоило ~40 с при 200+ прогонах)
+    entries = load_registry()
+    by_dir = {}
+    for e in entries:
+        try:
+            by_dir[Path(e['dir']).resolve()] = e
+        except OSError:
+            continue
 
     def add(d, reg=None):
         reg = reg or {}
@@ -668,10 +677,10 @@ def list_runs():
             **run_info(d),
         })
 
-    for e in load_registry():
+    for e in entries:
         add(e['dir'], e)
     for d in sorted(OUTPUTS.glob('*'), key=lambda p: p.stat().st_mtime, reverse=True):
-        add(d, registry_lookup(d))
+        add(d, by_dir.get(d.resolve()))
     runs.sort(key=lambda r: r['modified'], reverse=True)
     return runs
 
@@ -1375,9 +1384,11 @@ async def handle_chat_clear(request):
         # идём по list_runs(), а не по одному реестру: старые прогоны находятся сканом outputs
         data = load_projects()
         known = {(p['id'], c['id']) for p in data['projects'] for c in p.get('chats', [])}
-        names = [r['name'] for r in list_runs()
-                 if (r.get('project'), r.get('chat')) not in known
-                 and not (keep_fav and r.get('fav'))]
+        unassigned = await asyncio.to_thread(
+            lambda: [r for r in list_runs()
+                     if (r.get('project'), r.get('chat')) not in known
+                     and not (keep_fav and r.get('fav'))])
+        names = [r['name'] for r in unassigned]
     else:
         project, chat = body.get('project'), body.get('chat')
         if not project or not chat:
