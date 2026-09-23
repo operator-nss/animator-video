@@ -546,27 +546,54 @@ def load_registry():
         return []
 
 def save_registry(entries):
-    REGISTRY_FILE.write_text(json.dumps(entries, indent=1), encoding='utf-8')
+    atomic_json(REGISTRY_FILE, entries)
+
+def atomic_json(path, value):
+    """Readers see either the old or the new complete document."""
+    path = Path(path)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + '.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=1)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+def run_metadata(directory):
+    try:
+        value = json.loads((Path(directory)/'.ui-run.json').read_text(encoding='utf-8'))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+def save_run_metadata(directory, entry):
+    # Only membership and display metadata: never trust a persisted path.
+    atomic_json(Path(directory)/'.ui-run.json', {
+        key: entry.get(key) for key in ('project', 'chat', 'prompt_name', 'fav')
+    })
 
 def registry_add(name, directory, project=None, chat=None, **extra):
     directory = str(Path(directory).resolve())
     entries = load_registry()
-    old = next((e for e in entries if Path(e['dir']).resolve() == Path(directory)), {})
+    key = os.path.normcase(directory)
+    matches = lambda e: os.path.normcase(os.path.abspath(e['dir'])) == key
+    old = next((e for e in entries if matches(e)), run_metadata(directory))
     if project is None:
         project = old.get('project')
     if chat is None:
         chat = old.get('chat')
-    entries = [e for e in entries if Path(e['dir']).resolve() != Path(directory)]
+    entries = [e for e in entries if not matches(e)]
     # сохраняем прочие поля старой записи (избранное и т.п.), обновляя только связь с чатом
     entry = {k: v for k, v in old.items() if k not in ('name', 'dir')}
     entry.update({'name': name, 'dir': directory, 'project': project, 'chat': chat})
     if any(v for v in extra.values()):
         entry.update({k: v for k, v in extra.items() if v})
     entries.insert(0, entry)
-    # держим первые 2000 (свежие в голове): [-N:] отбрасывал бы только что вставленную запись.
-    # Лимит поднят с 200: при активной генерации старые записи молча терялись —
-    # и прогоны вне outputs/ пропадали из интерфейса (файлы оставались на диске).
-    save_registry(entries[:2000])
+    save_run_metadata(directory, entry)
+    # Ownership is persistent data, not a bounded cache.
+    save_registry(entries)
 
 def registry_lookup(directory):
     target = Path(directory).resolve()
@@ -575,8 +602,13 @@ def registry_lookup(directory):
 def resolve_under(rel):
     """Resolve rel against ROOT (absolute allowed), confined to outputs/, inputs/ and registry run dirs."""
     target = (ROOT/Path(rel)).resolve()
-    allowed = [OUTPUTS.resolve(), (ROOT/'inputs').resolve()] + [Path(e['dir']).resolve() for e in load_registry()]
-    for root in allowed:
+    # Most requests are thumbnails under these roots. Do not resolve the entire
+    # registry again for each image in a grid of hundreds of results.
+    for root in (OUTPUTS.resolve(), (ROOT/'inputs').resolve()):
+        if target == root or root in target.parents:
+            return target
+    for entry in load_registry():
+        root = Path(entry['dir']).resolve()
         if target == root or root in target.parents:
             return target
     raise web.HTTPBadRequest(text='Path outside allowed roots')
@@ -653,26 +685,27 @@ def list_runs():
             continue
 
     def add(d, reg=None):
-        reg = reg or {}
         d = Path(d)
         if not d.is_dir():
-            return
-        files = sorted(d.glob('frame_*.png'))
-        if not files:
             return
         key = str(d.resolve())
         if key in seen:
             return
         seen.add(key)
+        frame_count = sum(1 for _ in d.glob('frame_*.png'))
+        if not frame_count:
+            return
+        reg = {**run_metadata(d), **(reg or {})}
         mp4 = next(d.glob('*.mp4'), None)
         runs.append({
             'name': d.name,
             'dir': key,
+            'outdir': str(d.parent.resolve()),
             'project': reg.get('project'),
             'chat': reg.get('chat'),
             'fav': bool(reg.get('fav')),
             'prompt_name': reg.get('prompt_name') or '',
-            'frames': len(files),
+            'frames': frame_count,
             'mp4': f'{key}\\{mp4.name}' if mp4 else None,
             'reference': f'{key}\\reference_00001_.png',
             'modified': time.strftime('%Y-%m-%d %H:%M', time.localtime(d.stat().st_mtime)),
@@ -686,19 +719,48 @@ def list_runs():
     runs.sort(key=lambda r: r['modified'], reverse=True)
     return runs
 
+QUEUE_SNAPSHOT = {'expires': 0, 'pending': {}}
+QUEUE_LOCK = asyncio.Lock()
+
+async def pending_positions(session):
+    """Share one queue request across all trackers, including failed requests."""
+    async with QUEUE_LOCK:
+        if time.monotonic() >= QUEUE_SNAPSHOT['expires']:
+            try:
+                async with session.get(f'{COMFY_URL}/queue', timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                    resp.raise_for_status()
+                    queue = await resp.json()
+                QUEUE_SNAPSHOT['pending'] = {
+                    item[1]: i + 1 for i, item in enumerate(queue.get('queue_pending', [])) if len(item) > 1
+                }
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                QUEUE_SNAPSHOT['pending'] = {}
+            QUEUE_SNAPSHOT['expires'] = time.monotonic() + 2
+        return QUEUE_SNAPSHOT['pending']
+
 async def track_job(job_id, prompt_id, run_name, client_id):
     job = JOBS[job_id]
-    job['status'] = 'running'
+    if job['status'] != 'running':
+        return
     session = aiohttp.ClientSession()
     ws = None
     try:
-        try:
-            ws = await session.ws_connect(f'{COMFY_URL}/ws?clientId={client_id}')
-        except Exception:
-            ws = None
+        # Let the shared snapshot expire after submission before deciding whether
+        # this prompt needs a websocket/history polling (queued prompts do not).
+        await asyncio.sleep(2)
         while True:
             if job['status'] == 'cancelled':
                 return
+            pending = await pending_positions(session)
+            job['queue_pos'] = pending.get(prompt_id)
+            if job['queue_pos']:
+                await asyncio.sleep(2)
+                continue
+            if ws is None:
+                try:
+                    ws = await session.ws_connect(f'{COMFY_URL}/ws?clientId={client_id}')
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    pass
             if ws is not None:
                 try:
                     msg = await asyncio.wait_for(ws.receive(), timeout=2.0)
@@ -726,7 +788,8 @@ async def track_job(job_id, prompt_id, run_name, client_id):
                 if job['status'] == 'cancelled':
                     return
                 if entry['status']['status_str'] == 'success':
-                    job['status'] = 'done'
+                    job['node'] = 'Сохранение результата'
+                    job['progress'] = None
                     final_dir = OUTPUTS/run_name
                     target_root = Path(job.get('outdir') or OUTPUTS)
                     try:
@@ -749,6 +812,8 @@ async def track_job(job_id, prompt_id, run_name, client_id):
                         job['suggestion'] = await asyncio.to_thread(suggest_loop, frame_files(run_name))
                     except Exception:
                         job['suggestion'] = None
+                    if job['status'] != 'cancelled':
+                        job['status'] = 'done'
                 elif job.get('cancelling'):
                     job['status'] = 'cancelled'
                 else:
@@ -756,17 +821,10 @@ async def track_job(job_id, prompt_id, run_name, client_id):
                     job['error'] = f"ComfyUI: {entry['status']['status_str']} — см. history.json"
                 job['finished'] = time.time()
                 return
-            try:
-                async with session.get(f'{COMFY_URL}/queue') as resp:
-                    queue = await resp.json()
-                pending = [it[1] for it in queue.get('queue_pending', []) if len(it) > 1]
-                if prompt_id in pending:
-                    job['queue_pos'] = pending.index(prompt_id) + 1
-                else:
-                    job.pop('queue_pos', None)
-            except Exception:
-                pass
             await asyncio.sleep(1)
+    except Exception as exc:
+        if job['status'] != 'cancelled':
+            job.update(status='error', error=f'Не удалось завершить задачу: {exc}', finished=time.time())
     finally:
         if ws is not None:
             await ws.close()
@@ -1032,7 +1090,15 @@ async def handle_upload(request):
             raise web.HTTPRequestEntityTooLarge(64 << 20, len(data))
     (ROOT/'inputs').mkdir(parents=True, exist_ok=True)
     dest = ROOT/'inputs'/name
-    dest.write_bytes(bytes(data))
+    # Names are shared across chats and queued jobs. Never replace an input.
+    while True:
+        try:
+            with dest.open('xb') as stream:
+                stream.write(data)
+            break
+        except FileExistsError:
+            dest = ROOT/'inputs'/f'{Path(name).stem}-{uuid.uuid4().hex[:12]}{Path(name).suffix}'
+    name = dest.name
     from PIL import Image
     try:
         with Image.open(dest) as img:
@@ -1063,6 +1129,7 @@ async def submit_jobs_task(specs, end_source, params):
             fail_rest(0, f'Не удалось подготовить последний кадр: {exc}')
             return
     session = aiohttp.ClientSession()
+    copied_sources = set()
     try:
         for i, spec in enumerate(specs):
             job = JOBS.get(spec['job_id'])
@@ -1073,13 +1140,16 @@ async def submit_jobs_task(specs, end_source, params):
             try:
                 source = Path(spec['source'])
                 comfy_input = ROOT/'runtime/ComfyUI/input'/source.name
-                await asyncio.to_thread(shutil.copy2, source, comfy_input)
-                graph = build_workflow(source.name, spec['prompt'], spec['seed'], spec['run_base'],
+                if source not in copied_sources:
+                    await asyncio.to_thread(shutil.copy2, source, comfy_input)
+                    copied_sources.add(source)
+                graph = await asyncio.to_thread(build_workflow, source.name, spec['prompt'], spec['seed'], spec['run_base'],
                                        params['bg'], params['length'], params['fps'], params['loop'],
                                        end_input_name, params['scale'], params['engine'])
                 run_dir = ROOT/'outputs'/spec['run_name']
-                def _write(run_dir=run_dir, graph=graph):
+                def _write(run_dir=run_dir, graph=graph, job=job):
                     run_dir.mkdir(parents=True, exist_ok=True)
+                    save_run_metadata(run_dir, job)
                     (run_dir/'workflow-api.json').write_text(json.dumps(graph, indent=2), encoding='utf-8')
                 await asyncio.to_thread(_write)
                 client_id = uuid.uuid4().hex
@@ -1088,6 +1158,10 @@ async def submit_jobs_task(specs, end_source, params):
                 if submitted.get('node_errors'):
                     raise RuntimeError('Валидация не прошла: ' + json.dumps(submitted['node_errors'])[:500])
                 job['prompt_id'] = submitted['prompt_id']
+                if job['status'] != 'running' or job.get('cancelling'):
+                    async with session.post(f'{COMFY_URL}/queue', json={'delete': [job['prompt_id']]}):
+                        pass
+                    continue
                 asyncio.create_task(track_job(spec['job_id'], submitted['prompt_id'], spec['run_name'], client_id))
             except aiohttp.ClientConnectorError:
                 fail_rest(i, 'ComfyUI не запущен — выполните .\\start-comfyui.ps1')
@@ -1145,6 +1219,9 @@ async def handle_generate(request):
         raise web.HTTPBadRequest(text='fps от 1 до 60')
     project = body.get('project')
     chat = body.get('chat')
+    if project or chat:
+        if not find_chat(load_projects(), project, chat)[1]:
+            raise web.HTTPBadRequest(text='Исходный чат не найден. Выберите существующий чат перед генерацией.')
     outdir = Path(body.get('outdir') or OUTPUTS)
     if not outdir.is_absolute():
         outdir = ROOT/outdir
@@ -1212,8 +1289,10 @@ async def handle_generate(request):
     specs, job_ids = [], []
     now = time.time()
     k = 0
+    batch_id = uuid.uuid4().hex[:12]
     for img_idx, source in enumerate(sources):
-        run_base = f'{source.stem}-{preset}'
+        # Same image/preset/seed in two chats must never share output files.
+        run_base = f'{source.stem}-{batch_id}-{preset}'
         for p_idx, text in enumerate(prompts or [None]):
             p_name = prompt_names[p_idx] if text else ''
             for r in range(repeats):
@@ -1422,7 +1501,11 @@ async def handle_run_move(request):
         entries.insert(0, entry)
     entry['project'] = project
     entry['chat'] = chat
+    save_run_metadata(entry['dir'], entry)
     save_registry(entries)
+    for job in JOBS.values():
+        if job.get('run') == name:
+            job.update(project=project, chat=chat)
     return web.json_response({'ok': True})
 
 async def handle_fav(request):
@@ -1442,6 +1525,7 @@ async def handle_fav(request):
         entry = {'name': name, 'dir': str(resolved), 'project': None, 'chat': None}
         entries.insert(0, entry)
     entry['fav'] = fav
+    save_run_metadata(target, entry)
     save_registry(entries)
     return web.json_response({'ok': True, 'fav': fav})
 
@@ -2399,7 +2483,7 @@ const BUSY_DEFAULT = 'Обработка…';
 function busyShow(label) {
   busyN++;
   if (label) $('busyText').textContent = label;
-  if (busyTimer) return;
+  if (busyTimer || $('busyWrap').classList.contains('on')) return;
   busyTimer = setTimeout(() => {
     busyTimer = null;
     if (busyN > 0) { $('busyWrap').classList.add('on'); busyShownAt = Date.now(); }
@@ -2408,7 +2492,7 @@ function busyShow(label) {
 function busyHide() {
   busyN = Math.max(0, busyN - 1);
   if (busyN) return;
-  if (busyTimer) { clearTimeout(busyTimer); busyTimer = null; return; }
+  if (busyTimer) { clearTimeout(busyTimer); busyTimer = null; }
   const wrap = $('busyWrap');
   if (!wrap.classList.contains('on')) return;
   const hide = () => { if (!busyN) { wrap.classList.remove('on'); $('busyText').textContent = BUSY_DEFAULT; } };
@@ -2827,7 +2911,14 @@ function chatImgKey() { return curProject && curChat ? 'chatImg:' + curProject +
 function saveChatImages() {
   const k = chatImgKey();
   if (!k) return;
-  localStorage.setItem(k, JSON.stringify({ image: currentImage, images: batchImages.filter(Boolean) }));
+  localStorage.setItem(k, JSON.stringify({ image: currentImage, images: batchImages.filter(Boolean), endImage }));
+}
+function updateChatImages(key, changes) {
+  if (!key) return;
+  let state = {};
+  try { state = JSON.parse(localStorage.getItem(key) || '{}') || {}; } catch (e) {}
+  localStorage.setItem(key, JSON.stringify({...state, ...changes}));
+  if (key === chatImgKey()) applyChatImages();
 }
 function applyChatImages() {
   const k = chatImgKey();
@@ -2842,7 +2933,9 @@ function applyChatImages() {
   batchImages = Array.isArray(st && st.images) ? st.images.filter(Boolean) : [];
   if (batchImages.length) localStorage.setItem('batchImages', JSON.stringify(batchImages));
   else localStorage.removeItem('batchImages');
+  endImage = st && st.endImage ? st.endImage : null;
   setImage(st && st.image ? st.image : null);
+  setEndImage(endImage);
   renderBatchRow();
 }
 function syncChatImages() {   // вызывается из renderChats: применить при смене чата
@@ -2851,8 +2944,18 @@ function syncChatImages() {   // вызывается из renderChats: прим
   appliedChatKey = k;
   if (k) applyChatImages();
 }
-async function loadRuns(quiet) {
-  try { lastRuns = await api('/api/runs', {quiet}); renderRuns(); renderChats(); } catch (e) {}
+let runsLoading = null, runsReload = false;
+function loadRuns(quiet = true) {
+  if (runsLoading) { runsReload = true; return runsLoading; }
+  runsLoading = (async () => {
+    try {
+      do {
+        runsReload = false;
+        lastRuns = await api('/api/runs', {quiet}); renderRuns(); renderChats();
+      } while (runsReload);
+    } catch (e) {} finally { runsLoading = null; }
+  })();
+  return runsLoading;
 }
 $('showAll').onclick = () => { showAll = !showAll; renderRuns();
   $('showAll').textContent = showAll ? 'Показать последние ↓' : 'Показать все →'; };
@@ -3217,9 +3320,10 @@ let batchImages = [];
 try { batchImages = JSON.parse(localStorage.getItem('batchImages') || '[]'); } catch (e) {}
 if (!Array.isArray(batchImages)) batchImages = [];
 let batchDraft = [];
+let batchChatKey = null;
 let batchBusy = 0;
 
-function updateGoEnabled() { $('go').disabled = !(currentImage || batchImages.filter(Boolean).length); }
+function updateGoEnabled() { $('go').disabled = !chatImgKey() || !(currentImage || batchImages.filter(Boolean).length); }
 function renderBatchRow() {
   const n = batchImages.filter(Boolean).length;
   $('btnBatch').textContent = n ? '🖼 Изображений: ' + n + ' — изменить' : '➕ Добавить несколько изображений';
@@ -3260,6 +3364,8 @@ function renderBatchGrid() {
     : 'Перетащите изображения сюда<br>или кликните для выбора';
 }
 function openImgPanel() {
+  if (batchBusy) return;
+  batchChatKey = chatImgKey();
   const batch = batchImages.filter(Boolean);
   // пустой пакет, но одиночная картинка уже загружена — начать панель с неё
   batchDraft = (batch.length ? batch : (currentImage ? [currentImage] : [])).slice();
@@ -3308,10 +3414,8 @@ document.addEventListener('keydown', e => {
 });
 $('imgSave').onclick = () => {
   if (batchBusy) return;
-  batchImages = batchDraft.filter(Boolean).slice();
-  localStorage.setItem('batchImages', JSON.stringify(batchImages));
+  updateChatImages(batchChatKey, {images: batchDraft.filter(Boolean).slice()});
   closeImgPanel();
-  renderBatchRow();
   loadInputs();
 };
 $('imgAddMore').onclick = () => $('batchFile').click();
@@ -3422,11 +3526,11 @@ async function dropOnPreview(file) {
   if (!batchImages.filter(Boolean).length) { upload(file); return; }
   if (!/\.(png|jpe?g|webp)$/i.test(file.name)) { alert('Нужен PNG/JPG/JPEG/WEBP'); return; }
   const fd = new FormData(); fd.append('file', file);
+  const origin = chatImgKey();
+  const images = batchImages.slice();
   try {
     const info = await api('/api/upload', { method: 'POST', body: fd, busyLabel: 'Загружаем файл…' });
-    batchImages.push(info.name);
-    localStorage.setItem('batchImages', JSON.stringify(batchImages));
-    renderBatchRow();
+    updateChatImages(origin, {images: [...images, info.name]});
   } catch (e) { alert('Ошибка загрузки: ' + e.message); }
 }
 $('drop').ondrop = e => { e.preventDefault(); $('drop').classList.remove('hover'); dropOnPreview(e.dataTransfer.files[0]); };
@@ -3446,6 +3550,7 @@ function setEndImage(name) {
   }
   $('loopChk').disabled = !!endImage;
   if (endImage) $('loopChk').checked = false;
+  saveChatImages();
 }
 $('endDrop').onclick = e => { if (e.target.id !== 'endClear') $('endFile').click(); };
 $('endClear').onclick = e => { e.stopPropagation(); setEndImage(null); };
@@ -3457,19 +3562,21 @@ $('endDrop').ondrop = e => { e.preventDefault(); $('endDrop').classList.remove('
 async function uploadEnd(file) {
   if (!file.name.toLowerCase().endsWith('.png')) { alert('Нужен PNG'); return; }
   const fd = new FormData(); fd.append('file', file);
+  const origin = chatImgKey();
   try {
     const info = await api('/api/upload', { method: 'POST', body: fd, busyLabel:'Загружаем файл…' });
-    setEndImage(info.name);
+    updateChatImages(origin, {endImage: info.name});
   } catch (e) { alert('Ошибка загрузки: ' + e.message); }
 }
 
 async function upload(file) {
   if (!file.name.toLowerCase().endsWith('.png')) { alert('Нужен PNG'); return; }
   const fd = new FormData(); fd.append('file', file);
+  const origin = chatImgKey();
   try {
     const info = await api('/api/upload', { method: 'POST', body: fd, busyLabel:'Загружаем файл…' });
-    setImage(info.name);
-    loadInputs().then(() => $('existing').value = info.name);
+    updateChatImages(origin, {image: info.name});
+    loadInputs().then(() => { if (origin === chatImgKey()) $('existing').value = info.name; });
   } catch (e) { alert('Ошибка загрузки: ' + e.message); }
 }
 
@@ -3572,7 +3679,7 @@ $('pickDir').onclick = async () => {
 $('go').onclick = async () => {
   const batchOn = batchImages.filter(Boolean).length > 0;
   const srcImages = batchOn ? batchImages.filter(Boolean) : (currentImage ? [currentImage] : []);
-  if (!srcImages.length) return;
+  if (!srcImages.length || !chatImgKey()) return;
   $('go').disabled = true;
   const outdir = $('outDir').value.trim() || 'outputs';
   localStorage.setItem('outDir', outdir);
@@ -3595,7 +3702,7 @@ $('go').onclick = async () => {
                              scale: +$('scaleSel').value / 100,
                              length: durFrames(), fps: durFrames() / +$('lengthSel').value,
                              loop: $('loopChk').checked, end_image: endImage || undefined, outdir }) });
-    tab = 'queue'; syncTabs(); pollJobs(); loadRuns();
+    tab = 'queue'; syncTabs(); pollJobs();
   } catch (e) { alert(e.message); }
   updateGoEnabled();
 };
@@ -3618,12 +3725,16 @@ $('btnCancelAll').onclick = async () => {
 
 let lastJobs = [];
 let lastDoneCount = -1;
+let jobsPolling = false;
 async function pollJobs() {
+  if (jobsPolling) return;
+  jobsPolling = true;
   try {
     lastJobs = await api('/api/jobs', {quiet:true}); renderJobs();
     const done = lastJobs.filter(j => j.status !== 'running').length;
-    if (done !== lastDoneCount) { lastDoneCount = done; loadRuns(true); }
-  } catch (e) {}
+    if (lastDoneCount >= 0 && done !== lastDoneCount) loadRuns(true);
+    lastDoneCount = done;
+  } catch (e) {} finally { jobsPolling = false; }
 }
 
 let sdState = null;
@@ -3666,6 +3777,7 @@ let bootWaiters = [];
 function markBooted() { bootDone = true; bootWaiters.forEach(f => f()); bootWaiters = []; }
 function waitBoot() { return bootDone ? Promise.resolve() : new Promise(r => bootWaiters.push(r)); }
 
+let jobsMarkup = '';
 function renderJobs() {
   const active = lastJobs.filter(j => j.status === 'running');
   const finished = lastJobs.filter(j => j.status !== 'running');
@@ -3676,10 +3788,11 @@ function renderJobs() {
   $('cntDone').classList.toggle('zero', !finished.length);
   const list = tab === 'queue' ? active : finished;
   if (!list.length) {
+    jobsMarkup = '';
     $('queueList').innerHTML = `<div class="empty">${tab === 'queue' ? 'Очередь пуста' : 'Пока ничего не завершено в этой сессии — результаты всех прогонов ниже'}</div>`;
     return;
   }
-  $('queueList').innerHTML = list.map(j => {
+  const markup = list.map(j => {
     let pLbl = '';
     if (j.prompt_n > 1) pLbl = ' · промпт ' + j.prompt_i + '/' + j.prompt_n;
     if (j.prompt_name) pLbl += (pLbl ? ' — ' : ' · ') + esc(j.prompt_name);
@@ -3705,7 +3818,7 @@ function renderJobs() {
       : (j.mp4 ? `<button class="btn-play-sm" data-play="${esc(j.mp4)}|${esc(j.run)}|${esc(j.preset)}">▶</button>
                  <button class="btn-play-sm" data-loop="${esc(j.run)}|${esc(j.preset)}">🗡</button>` : '');
     return `<div class="qrow">
-      <img src="${fileUrl(j.thumb)}" alt="">
+      <img src="${fileUrl(j.thumb)}" loading="lazy" decoding="async" alt="">
       <div class="qmain">
         <div class="qname">${presetChip(j.preset)}<span class="ellip" title="${esc(j.run)}">${esc(j.run)}</span></div>
         <div class="qmeta">${meta}</div>
@@ -3715,6 +3828,9 @@ function renderJobs() {
       <div style="display:flex;gap:6px">${actions}</div>
     </div>`;
   }).join('');
+  if (markup === jobsMarkup) return;
+  jobsMarkup = markup;
+  $('queueList').innerHTML = markup;
   $('queueList').querySelectorAll('[data-cancel]').forEach(b =>
     b.onclick = () => api('/api/cancel', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ job: b.dataset.cancel })}).then(pollJobs));
@@ -3730,7 +3846,7 @@ async function rerun(runName) {
   try {
     await api('/api/generate', { method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ image: r.image, seed: r.seed ?? 0, preset: r.preset || 'walk',
-                             bg: r.bg || 'green', outdir: r.dir || 'outputs', engine: r.engine || 'hunyuan',
+                             bg: r.bg || 'green', outdir: r.outdir || 'outputs', engine: r.engine || 'hunyuan',
                              project: r.project || curProject, chat: r.chat || curChat,
                              prompt: r.preset === 'custom' ? r.prompt : undefined,
                              length: r.frames || 97, fps: r.fps ?? 24, loop: !!r.loop, end_image: r.end || undefined }) });
@@ -4072,7 +4188,7 @@ initModeChooser()
       });
     }
   })
-  .then(() => { markBooted(); checkSetup(); loadPresets(); loadInputs(); pollJobs(); setInterval(pollJobs, 1500); pollShutdown(); setInterval(pollShutdown, 1500); setInterval(renderSd, 1000); setInterval(initServerBadge, 15000); loadTree(false).then(loadRuns()); });
+  .then(() => { markBooted(); checkSetup(); loadPresets(); loadInputs(); pollJobs(); setInterval(pollJobs, 1500); pollShutdown(); setInterval(pollShutdown, 1500); setInterval(renderSd, 1000); setInterval(initServerBadge, 15000); loadTree().then(() => loadRuns()); });
 </script>
 </body></html>"""
 
