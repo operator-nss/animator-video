@@ -563,8 +563,10 @@ def registry_add(name, directory, project=None, chat=None, **extra):
     if any(v for v in extra.values()):
         entry.update({k: v for k, v in extra.items() if v})
     entries.insert(0, entry)
-    # держим первые 200 (свежие в голове): [-200:] отбрасывал бы только что вставленную запись
-    save_registry(entries[:200])
+    # держим первые 2000 (свежие в голове): [-N:] отбрасывал бы только что вставленную запись.
+    # Лимит поднят с 200: при активной генерации старые записи молча терялись —
+    # и прогоны вне outputs/ пропадали из интерфейса (файлы оставались на диске).
+    save_registry(entries[:2000])
 
 def registry_lookup(directory):
     target = Path(directory).resolve()
