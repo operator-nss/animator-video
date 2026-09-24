@@ -1760,13 +1760,14 @@ body { font-family: Inter, 'SF Pro Display', 'SF Pro Text', 'Segoe UI', system-u
 .proj-head h2 { margin:0; font-size:17px; }
 .chatsec { margin-bottom:20px; }
 .chathead { display:flex; align-items:center; gap:8px; margin-bottom:8px; cursor:pointer; }
-.chathead h3 { margin:0; font-size:14px; font-weight:600; }
+.chathead h3 { margin:0; font-size:14px; font-weight:600; min-width:0;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .chathead .cnt2 { color:var(--muted); font-size:12.5px; }
 .chathead .dot { width:9px; height:9px; border-radius:50%; background:var(--ok); }
 .chathead .hbtn { background:none; border:none; font-size:12px; cursor:pointer; opacity:.75; padding:2px 4px; }
 .chathead .hbtn:hover { opacity:1; }
 .chathead .chdel { background:none; border:none; color:var(--muted); font-size:13px;
-  padding:3px 7px; border-radius:6px; cursor:pointer; }
+  padding:3px 7px; border-radius:6px; cursor:pointer; flex:none; }
 .chathead .chdel:first-of-type { margin-left:auto; }
 .chathead .chdel:hover { color:#ff8b8f; background:rgba(229,72,77,.14); }
 .chatrow { display:flex; gap:12px; flex-wrap:wrap; padding-bottom:8px; }
@@ -3035,7 +3036,7 @@ function renderRuns() {
         <div class="chathead" title="Открыть чат: генерация и результаты — только он">
           ${(!viewAllChats && c.id === curChat) ? '<span class="dot" title="Активный чат — генерация идёт сюда"></span>' : ''}
           <h3>${esc(c.name)}</h3><span class="cnt2">${runs.length || ''}</span>
-          ${favCnt && runs.length > favCnt ? `<button class="chdel keepfav" data-clearchat="${esc(proj.id)}|${esc(c.id)}" data-keepfav="1" data-cnt="${runs.length - favCnt}" title="Удалить все прогоны этого чата, кроме избранного (останется ${favCnt})"><span style="color:#ff4d6d">♥</span>🗑</button>` : ''}
+          ${runs.length > favCnt ? `<button class="chdel keepfav" data-clearchat="${esc(proj.id)}|${esc(c.id)}" data-keepfav="1" data-cnt="${runs.length - favCnt}" title="Удалить все прогоны этого чата, кроме избранного (останется ${favCnt})"><span style="color:#ff4d6d">♥</span>🗑</button>` : ''}
           ${runs.length ? `<button class="chdel" data-clearchat="${esc(proj.id)}|${esc(c.id)}" data-cnt="${runs.length}" title="Удалить все прогоны этого чата">🗑</button>` : ''}
         </div>
         <div class="chatrow">${runs.map(runCard).join('') ||
@@ -3051,7 +3052,7 @@ function renderRuns() {
       html += `<div class="projlabel">Без проекта</div><div class="chatsec" data-unassigned="1">
         <div class="chathead" title="Прогоны, чей проект или чат удалён (или созданные до проектов)">
           <span class="cnt2">${un.length}</span>
-          ${favUn && un.length > favUn ? `<button class="chdel keepfav" data-clearun="1" data-keepfav="1" data-cnt="${un.length - favUn}" title="Удалить все прогоны без проекта, кроме избранного (останется ${favUn})"><span style="color:#ff4d6d">♥</span>🗑</button>` : ''}
+          ${un.length > favUn ? `<button class="chdel keepfav" data-clearun="1" data-keepfav="1" data-cnt="${un.length - favUn}" title="Удалить все прогоны без проекта, кроме избранного (останется ${favUn})"><span style="color:#ff4d6d">♥</span>🗑</button>` : ''}
           ${un.length ? `<button class="chdel" data-clearun="1" data-cnt="${un.length}" title="Удалить все прогоны без проекта">🗑</button>` : ''}
         </div>
         <div class="chatrow">${un.map(runCard).join('')}</div></div>`;
@@ -3083,6 +3084,7 @@ function bindRunCards() {
         body: JSON.stringify({run, fav: on})});
       const rr = lastRuns.find(x => x.name === run);
       if (rr) rr.fav = on;
+      renderRuns();
     } catch (e) {
       b.classList.toggle('on', !on); b.title = 'Добавить в избранное';
       alert('Не удалось изменить избранное: ' + e.message);

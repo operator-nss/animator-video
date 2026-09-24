@@ -76,3 +76,29 @@ test('previews and delayed uploads stay in their originating chat', () => {
   assert.equal(context.endImage, 'end-a.png');
   assert.deepEqual([...context.batchImages], ['batch-a.png']);
 });
+
+test('keep-favorites delete appears whenever a chat has non-favorite runs', () => {
+  const elements = Object.fromEntries(['resTitle', 'chatBack', 'favZip', 'resGrid'].map(id =>
+    [id, {classList: {toggle() {}}, textContent: '', innerHTML: ''}]));
+  const context = vm.createContext({
+    $: id => elements[id], tree: {projects: [{id: 'p', name: 'Project', chats: [{id: 'c', name: 'Chat'}]}]},
+    curProject: 'p', curChat: 'c', viewAllChats: false, chatFocus: true,
+    lastRuns: [], esc: x => x, runCard: () => '', bindRunCards() {},
+  });
+  vm.runInContext(source.slice(source.indexOf('function renderRuns()'), source.indexOf('function bindRunCards()')), context);
+  const check = (runs, expectedCount) => {
+    context.lastRuns = runs;
+    vm.runInContext('renderRuns()', context);
+    const button = elements.resGrid.innerHTML.match(/<button class="chdel keepfav"[^>]+>/);
+    assert.equal(button?.[0].match(/data-cnt="(\d+)"/)?.[1] ?? null, expectedCount);
+  };
+  check([{name: 'one', project: 'p', chat: 'c', fav: false}], '1');
+  check([{name: 'one', project: 'p', chat: 'c', fav: true},
+    {name: 'two', project: 'p', chat: 'c', fav: false}], '1');
+  check([{name: 'one', project: 'p', chat: 'c', fav: true}], null);
+  check([], null);
+  context.viewAllChats = true;
+  context.lastRuns = [{name: 'orphan', fav: false}];
+  vm.runInContext('renderRuns()', context);
+  assert.match(elements.resGrid.innerHTML, /class="chdel keepfav" data-clearun="1"[^>]*data-cnt="1"/);
+});
