@@ -6463,9 +6463,18 @@ try {
 } catch (e) {}
 async function loadModels(quiet = true) {
   try {
-    modelsData = await api('/api/models', {quiet});
+    const data = bootDone ? await api('/api/models', {quiet}) : await fetchJsonQuick('/api/models', 8000);
+    if (!data || !Array.isArray(data.models)) throw new Error('Не удалось получить список моделей от сервера');
+    modelsData = data;
     try { sessionStorage.setItem('cacheModelsData', JSON.stringify(modelsData)); } catch (e) {}
-  } catch (e) { return; }
+  } catch (e) {
+    if (!$('modelsModal').classList.contains('hidden') && !(modelsData.models || []).length) {
+      $('modelsListBody').innerHTML = `<div class="note" style="padding:12px;color:#ff8b8f">${ico('alert-triangle', 14)} ${esc(e.message || 'Ошибка загрузки моделей')} <button type="button" class="btn-ghost" id="retryModelsLoad" style="margin-left:8px;padding:3px 10px;font-size:12px">Повторить</button></div>`;
+      const rb = $('retryModelsLoad');
+      if (rb) rb.onclick = () => loadModels(false);
+    }
+    return;
+  }
   syncEngine();
   renderModelNote();
   if (!$('modelsModal').classList.contains('hidden')) renderModelsModal();
@@ -6481,6 +6490,11 @@ async function loadModels(quiet = true) {
 function openModelsModal(tabName = 'list') {
   $('modelsModal').classList.remove('hidden');
   switchModelsTab(tabName);
+  if ((modelsData.models || []).length) {
+    renderModelsModal();
+  } else {
+    $('modelsListBody').innerHTML = '<div class="note" style="padding:14px"><span class="spin"></span>Загружаю список моделей…</div>';
+  }
   loadModels(true);
 }
 function switchModelsTab(tabName) {
@@ -8152,7 +8166,12 @@ async function initServerBadge() {
   };
   if (serverInfo) renderBadge(serverInfo);
   try {
-    const r = await fetch(BASE + '/api/server-info').then(x => x.ok ? x.json() : null);
+    let r = await fetchJsonQuick('/api/server-info', 3500);
+    if (!r && BASE && (location.hostname === '127.0.0.1' || location.hostname === 'localhost')) {
+      BASE = '';
+      localStorage.setItem('srvBase', '');
+      r = await fetchJsonQuick('/api/server-info', 3500);
+    }
     if (!r) return;
     serverInfo = r;
     try { sessionStorage.setItem('cacheServerInfo', JSON.stringify(r)); } catch (e) {}
@@ -8237,7 +8256,7 @@ function initModeChooser() {
 initModeChooser()
   .then(() => initServerBadge())
   .then(async () => {
-    const si = await fetch(BASE + '/api/server-info', {headers: authToken ? {'X-Auth': authToken} : {}}).then(r => r.ok ? r.json() : null).catch(() => null);
+    const si = serverInfo || await fetchJsonQuick('/api/server-info', 3500);
     if (si && si.pin && !si.pin_ok) {
       await new Promise(res => {
         askPin();
