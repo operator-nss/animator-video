@@ -7446,12 +7446,31 @@ document.addEventListener('keydown', e => {
 
 $('btnHelp').onclick = () => $('helpModal').classList.remove('hidden');
 let sagePollTimer = null;
+async function fetchJsonQuick(path, timeoutMs = 4500) {
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const r = await fetch(BASE + path, {
+      headers: authToken ? {'X-Auth': authToken} : {},
+      signal: ctrl.signal,
+    });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(tid);
+  }
+}
 async function renderSettingsModal() {
-  const [si, st, acc] = await Promise.all([
-    fetch(BASE + '/api/server-info').then(r => r.ok ? r.json() : {}).catch(() => ({})),
-    api('/api/comfy-status', {quiet:true}).catch(() => ({ ok: false, installed: false, starting: false })),
-    api('/api/accel-status', {quiet:true}).catch(() => ({ fast_fp16: true, cache_lru: true, sage_enabled: true, sage_installed: false })),
+  const [siRaw, stRaw, accRaw] = await Promise.all([
+    fetchJsonQuick('/api/server-info'),
+    fetchJsonQuick('/api/comfy-status'),
+    fetchJsonQuick('/api/accel-status'),
   ]);
+  const si = siRaw || {};
+  const st = stRaw || { ok: false, installed: false, starting: false };
+  const acc = accRaw || { fast_fp16: true, cache_lru: true, sage_enabled: true, sage_installed: false };
   let comfyRowHtml;
   if (st.ok) {
     comfyRowHtml = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:9px 12px;margin-bottom:10px;background:var(--panel2);border:1px solid rgba(47,158,110,.35);border-radius:10px">` +
@@ -8228,6 +8247,7 @@ initModeChooser()
       });
     }
   })
+  .catch(() => {})
   .then(() => { markBooted(); checkSetup(); loadModels(true); loadPresets(); loadInputs(); refreshTrashBadge(); pollJobs(); pollShutdown(); setInterval(() => { if (!document.hidden) renderSd(); }, 1000); setInterval(() => { if (!document.hidden) initServerBadge(); }, 15000); loadTree().then(() => loadRuns()); });
 </script>
 </body></html>"""
