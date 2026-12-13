@@ -2723,25 +2723,14 @@ async def handle_fav(request):
     save_registry(entries)
     return web.json_response({'ok': True, 'fav': fav})
 
-async def handle_comfy_status(request):
-    try:
-        session = get_http_session()
-        async with session.get(f'{COMFY_URL}/system_stats', timeout=aiohttp.ClientTimeout(total=3)) as resp:
-            data = await resp.json()
-        return web.json_response({'ok': True, 'version': data.get('system', {}).get('comfyui_version')})
-    except Exception:
-        return web.json_response({'ok': False})
-
-async def handle_comfy_restart(request):
-    """Перезапустить ComfyUI (например после установки нового custom node или моделей)."""
+async def _stop_comfy_process():
     global COMFY_PROCESS
-    if not comfy_installed():
-        raise web.HTTPBadRequest(text='ComfyUI ещё не установлен')
     if COMFY_PROCESS is not None and COMFY_PROCESS.returncode is None:
         try:
             COMFY_PROCESS.terminate()
         except OSError:
             pass
+        COMFY_PROCESS = None
     if os.name == 'nt':
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -2754,8 +2743,43 @@ async def handle_comfy_restart(request):
             await asyncio.wait_for(proc.wait(), timeout=10)
         except Exception:
             pass
+    SERVER_STATS_CACHE['expires'] = 0.0
+
+async def handle_comfy_status(request):
+    inst = comfy_installed()
+    try:
+        session = get_http_session()
+        async with session.get(f'{COMFY_URL}/system_stats', timeout=aiohttp.ClientTimeout(total=3)) as resp:
+            data = await resp.json()
+        return web.json_response({'ok': True, 'installed': True, 'starting': False,
+                                  'version': data.get('system', {}).get('comfyui_version')})
+    except Exception:
+        return web.json_response({'ok': False, 'installed': inst, 'starting': bool(COMFY_STARTING)})
+
+async def handle_comfy_start(request):
+    """Запустить ComfyUI прямо из веб-интерфейса."""
+    if not comfy_installed():
+        raise web.HTTPBadRequest(text='ComfyUI ещё не установлен — нажмите «Установить ComfyUI»')
+    ok = await ensure_comfy(wait_seconds=120)
+    SERVER_STATS_CACHE['expires'] = 0.0
+    if not ok:
+        tail = comfy_log_tail()
+        raise web.HTTPBadRequest(text='ComfyUI не поднялся — см. outputs/comfyui-server.err.log' + (f'\n{tail}' if tail else ''))
+    return web.json_response({'ok': True})
+
+async def handle_comfy_stop(request):
+    """Остановить ComfyUI из веб-интерфейса."""
+    await _stop_comfy_process()
+    return web.json_response({'ok': True})
+
+async def handle_comfy_restart(request):
+    """Перезапустить ComfyUI (например после установки нового custom node или моделей)."""
+    if not comfy_installed():
+        raise web.HTTPBadRequest(text='ComfyUI ещё не установлен')
+    await _stop_comfy_process()
     await asyncio.sleep(1)
     ok = await ensure_comfy(wait_seconds=120)
+    SERVER_STATS_CACHE['expires'] = 0.0
     if not ok:
         raise web.HTTPBadRequest(text='ComfyUI не поднялся после перезапуска — см. outputs/comfyui-server.err.log')
     return web.json_response({'ok': True})
@@ -7407,12 +7431,32 @@ let sagePollTimer = null;
 async function renderSettingsModal() {
   const [si, st, acc] = await Promise.all([
     fetch(BASE + '/api/server-info').then(r => r.ok ? r.json() : {}).catch(() => ({})),
-    api('/api/comfy-status', {quiet:true}).catch(() => ({ ok: false })),
+    api('/api/comfy-status', {quiet:true}).catch(() => ({ ok: false, installed: false, starting: false })),
     api('/api/accel-status', {quiet:true}).catch(() => ({ fast_fp16: true, cache_lru: true, sage_enabled: true, sage_installed: false })),
   ]);
-  const comfy = st.ok
-    ? `<span style="color:#86efac">${ico('check', 13)} запущен (v${esc(st.version)})</span>`
-    : `<span style="color:var(--danger)">${ico('x', 13)} не запущен — выполните start-comfyui.ps1</span>`;
+  let comfyRowHtml;
+  if (st.ok) {
+    comfyRowHtml = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:9px 12px;margin-bottom:10px;background:var(--panel2);border:1px solid rgba(47,158,110,.35);border-radius:10px">` +
+      `<span class="btn-ic" style="color:#86efac;font-weight:600">${ico('check', 14)} ComfyUI запущен (v${esc(st.version || '')})</span>` +
+      `<div style="display:flex;gap:6px">` +
+        `<button class="btn-ghost btn-ic" id="restartComfy" style="height:30px;padding:0 10px;font-size:12px" title="Перезапустить ComfyUI (применяет флаги ускорения и новые узлы)">${ico('rotate-ccw', 13)} Перезапустить</button>` +
+        `<button class="btn-cancel btn-ic" id="stopComfy" style="height:30px;padding:0 10px;font-size:12px" title="Остановить сервер ComfyUI">${ico('square', 12)} Остановить</button>` +
+      `</div></div>`;
+  } else if (st.starting) {
+    comfyRowHtml = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 12px;margin-bottom:10px;background:var(--panel2);border:1px solid var(--border);border-radius:10px">` +
+      `<span class="btn-ic" style="color:#93c5fd"><span class="spin"></span> ComfyUI запускается…</span>` +
+      `</div>`;
+  } else if (st.installed) {
+    comfyRowHtml = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:9px 12px;margin-bottom:10px;background:var(--panel2);border:1px solid rgba(245,158,11,.4);border-radius:10px">` +
+      `<span class="btn-ic" style="color:#fde68a">${ico('alert-triangle', 14)} ComfyUI остановлен</span>` +
+      `<button class="btn-primary btn-ic" id="startComfy" style="height:30px;padding:0 12px;font-size:12.5px">${ico('play', 13)} Запустить ComfyUI</button>` +
+      `</div>`;
+  } else {
+    comfyRowHtml = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:9px 12px;margin-bottom:10px;background:var(--panel2);border:1px solid rgba(229,72,77,.4);border-radius:10px">` +
+      `<span class="btn-ic" style="color:#ff8b8f">${ico('x', 14)} ComfyUI ещё не установлен</span>` +
+      `<button class="btn-primary btn-ic" id="installComfyQuick" style="height:30px;padding:0 12px;font-size:12.5px">${ico('download', 13)} Установить ComfyUI</button>` +
+      `</div>`;
+  }
   const sageBadge = acc.sage_installed
     ? `<span class="chip" style="background:rgba(47,158,110,.2);color:#86efac;border-color:rgba(47,158,110,.45)">${ico('check', 11)} установлен</span>`
     : acc.sage_installing
@@ -7442,18 +7486,16 @@ async function renderSettingsModal() {
         </div>
         <div style="flex:none">${sageBadge}</div>
       </div>
-      <div class="note" style="margin-top:8px;font-size:11.5px">Изменения флагов применяются после нажатия «Перезапустить ComfyUI» ниже.</div>
+      <div class="note" style="margin-top:8px;font-size:11.5px">Изменения флагов применяются после запуска или перезапуска ComfyUI.</div>
     </div>`;
   $('settingsBody').innerHTML =
-    'ComfyUI: ' + comfy + '<br>' +
-    'UI: start-ui.ps1 · http://127.0.0.1:8788<br>' +
-    'Персонажи: inputs/ · Результаты: outputs/<br>' +
+    comfyRowHtml +
+    'UI: http://127.0.0.1:8788 · Персонажи: inputs/ · Результаты: outputs/<br>' +
     'Пресеты: workflows/prompts/*.txt (можно редактировать прямо из интерфейса)' +
     accelHtml +
     `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">` +
     `<button class="btn-ghost btn-ic" id="openSetupBtn" style="padding:5px 10px">${ico('download', 13)} Мастер установки</button>` +
     `<button class="btn-ghost btn-ic" id="switchSrv" style="padding:5px 10px">${ico('refresh-cw', 13)} Сменить компьютер генерации</button>` +
-    `<button class="btn-ghost btn-ic" id="restartComfy" style="padding:5px 10px" title="Перезапустить сервер ComfyUI (применяет флаги ускорения, custom nodes и новые модели)">${ico('rotate-ccw', 13)} Перезапустить ComfyUI</button>` +
     `</div>` +
     (si.pin_value ? '<br>PIN для подключения с других устройств: <b style="font-size:20px;letter-spacing:3px">' + esc(si.pin_value) + '</b> ' +
       `<button class="btn-ghost btn-ic" id="pinRotate" style="padding:5px 10px">${ico('refresh-cw', 13)} Обновить</button>` +
@@ -7485,7 +7527,7 @@ async function renderSettingsModal() {
       renderSettingsModal();
     } catch (e) { toast(e.message, 'err'); isb.disabled = false; }
   };
-  if (acc.sage_installing && !$('settingsModal').classList.contains('hidden')) {
+  if ((acc.sage_installing || st.starting) && !$('settingsModal').classList.contains('hidden')) {
     if (!sagePollTimer) sagePollTimer = setInterval(() => {
       if ($('settingsModal').classList.contains('hidden')) { clearInterval(sagePollTimer); sagePollTimer = null; return; }
       renderSettingsModal();
@@ -7493,14 +7535,38 @@ async function renderSettingsModal() {
   } else if (sagePollTimer) {
     clearInterval(sagePollTimer); sagePollTimer = null;
   }
-  const osb = document.getElementById('openSetupBtn');
-  if (osb) osb.onclick = () => {
+  const openSetup = () => {
     closeModalEl($('settingsModal'));
     api('/api/readiness', {quiet:true}).then(r => {
       $('setupModal').classList.remove('hidden');
       renderSetup(r, null);
       if (!setupTimer) setupTimer = setInterval(setupTick, 1000);
     }).catch(() => {});
+  };
+  const osb = document.getElementById('openSetupBtn');
+  if (osb) osb.onclick = openSetup;
+  const icq = document.getElementById('installComfyQuick');
+  if (icq) icq.onclick = openSetup;
+  const sc = document.getElementById('startComfy');
+  if (sc) sc.onclick = async () => {
+    sc.disabled = true;
+    try {
+      await api('/api/comfy/start', {method:'POST', busyLabel:'Запускаем ComfyUI (до минуты)…'});
+      toast('ComfyUI запущен', 'ok');
+      initServerBadge();
+      renderSettingsModal();
+    } catch (e) { toast(e.message, 'err'); sc.disabled = false; }
+  };
+  const stp = document.getElementById('stopComfy');
+  if (stp) stp.onclick = async () => {
+    if (!confirm('Остановить сервер ComfyUI?')) return;
+    stp.disabled = true;
+    try {
+      await api('/api/comfy/stop', {method:'POST', busyLabel:'Останавливаем ComfyUI…'});
+      toast('ComfyUI остановлен', 'info');
+      initServerBadge();
+      renderSettingsModal();
+    } catch (e) { toast(e.message, 'err'); stp.disabled = false; }
   };
   const sw = document.getElementById('switchSrv');
   if (sw) sw.onclick = () => { localStorage.removeItem('srvBase'); localStorage.setItem('srvChoose', '1'); location.reload(); };
@@ -7511,6 +7577,7 @@ async function renderSettingsModal() {
     try {
       await api('/api/comfy/restart', {method:'POST', busyLabel:'Перезапускаем ComfyUI…'});
       toast('ComfyUI перезапущен', 'ok');
+      initServerBadge();
       renderSettingsModal();
     } catch (e) { toast(e.message, 'err'); rc.disabled = false; }
   };
@@ -8037,7 +8104,9 @@ async function initServerBadge() {
     const gpu = r.gpu ? String(r.gpu).replace(/^cuda:\\d+ /, '').replace('NVIDIA GeForce ', '').split(' : ')[0] : '';
     b.innerHTML = `<span class="dot2${r.comfy ? '' : ' off'}"></span>` +
       `${esc(r.name)}${gpu ? ' · ' + esc(gpu) + ' · ' + r.vram_total_gb + ' GB' : ''}`;
-    b.title = (r.comfy ? 'ComfyUI готов' : 'ComfyUI не отвечает') + (r.models_ok ? ' · модели на месте' : ' · модели не найдены');
+    b.style.cursor = 'pointer';
+    b.title = (r.comfy ? 'ComfyUI готов' : 'ComfyUI не запущен — нажмите, чтобы запустить или установить') + (r.models_ok ? ' · модели на месте' : ' · модели не найдены');
+    b.onclick = () => $('btnSettings').click();
     renderModelNote();
   };
   if (serverInfo) renderBadge(serverInfo);
@@ -8203,6 +8272,8 @@ def main():
     app.router.add_post('/api/cleanup-drafts', handle_cleanup_drafts)
     app.router.add_post('/api/pick-folder', handle_pick_folder)
     app.router.add_get('/api/comfy-status', handle_comfy_status)
+    app.router.add_post('/api/comfy/start', handle_comfy_start)
+    app.router.add_post('/api/comfy/stop', handle_comfy_stop)
     app.router.add_post('/api/comfy/restart', handle_comfy_restart)
     app.router.add_get('/api/runs', handle_runs)
     app.router.add_get('/api/loop', handle_loop)
