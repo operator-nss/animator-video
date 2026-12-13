@@ -3908,6 +3908,7 @@ img.wide { width:420px; border-radius:6px;
         <button type="button" class="fchip" data-bd="bg-game">Игровой</button>
       </div>
       <button type="button" class="btn-ghost btn-ic" id="loopPreviewBtn" style="padding:5px 10px;font-size:12.5px"><span data-ico="play" data-sz="14"></span> Предпросмотр цикла</button>
+      <button type="button" class="btn-ghost btn-ic" id="loopCloseBtn" style="padding:5px 8px" title="Закрыть панель цикла" aria-label="Закрыть панель цикла"><span data-ico="x" data-sz="15"></span></button>
     </div>
   </div>
   <div id="loopSuggest" class="qstat"></div>
@@ -7678,6 +7679,11 @@ function stopLoopPreview() {
   const btn = $('loopPreviewBtn');
   if (btn) btn.innerHTML = `${ico('play', 14)} Предпросмотр цикла`;
 }
+if ($('loopCloseBtn')) $('loopCloseBtn').onclick = () => {
+  stopLoopPreview();
+  $('loopPanel').classList.add('hidden');
+  selected = null;
+};
 function frameFileUrl(dir, idx1Based) {
   const f = Math.max(1, Math.min(selectedRunFrames, Math.round(idx1Based)));
   return fileUrl(dir + '/frame_' + String(f).padStart(5, '0') + '_.png');
