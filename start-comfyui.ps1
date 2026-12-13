@@ -32,9 +32,15 @@ if ($useCache -and $cliText -match '--cache-lru') {
     $argsList += @('--cache-lru', '2')
 }
 if ($useSage -and $cliText -match '--use-sage-attention') {
-    & $py -c "import sageattention" 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        $argsList += '--use-sage-attention'
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $py -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('sageattention') else 1)" 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            $argsList += '--use-sage-attention'
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
 }
 
