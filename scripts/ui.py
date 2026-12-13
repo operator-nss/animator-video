@@ -1589,21 +1589,26 @@ async def handle_pin_rotate(request):
     return web.json_response({'pin': rotate_pin()})
 
 def local_subnets():
-    """Private /24 subnets of this machine (skip loopback, VPN 198.18/15)."""
-    nets = set()
+    """Private /24 subnets of this machine (skip loopback, link-local, VPN 198.18/15)."""
+    nets = []
+    seen = set()
     try:
         infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
-        ips = {i[4][0] for i in infos}
+        ips = sorted({i[4][0] for i in infos})
     except Exception:
-        ips = set()
-    ips.discard('127.0.0.1')
+        ips = []
     for ip in ips:
-        if ip.startswith('198.18.') or ip.startswith('169.254.'):
+        if ip == '127.0.0.1' or ip.startswith(('198.18.', '198.19.', '169.254.')):
             continue
         first = int(ip.split('.')[0])
         if first == 10 or (first == 192 and ip.startswith('192.168.')) or \
            (first == 172 and 16 <= int(ip.split('.')[1]) <= 31):
-            nets.add(ip.rsplit('.', 1)[0])
+            net = ip.rsplit('.', 1)[0]
+            if net not in seen:
+                seen.add(net)
+                nets.append(net)
+    # Prioritize 192.168.* (typical home/office LAN) ahead of virtual 172.*/10.* adapters
+    nets.sort(key=lambda n: (0 if n.startswith('192.168.') else (1 if n.startswith('10.') else 2), n))
     return nets
 
 async def handle_scan(request):
@@ -1614,15 +1619,19 @@ async def handle_scan(request):
     except Exception:
         own = {'127.0.0.1'}
     found = []
+    found_ips = set()
 
     session = get_http_session()
 
     async def probe(ip):
         try:
             async with session.get(f'http://{ip}:8788/api/server-info',
-                                   timeout=aiohttp.ClientTimeout(total=1.2)) as resp:
+                                   timeout=aiohttp.ClientTimeout(total=0.85)) as resp:
+                if resp.status != 200:
+                    return
                 data = await resp.json()
-            if data.get('name'):
+            if data.get('name') and ip not in found_ips:
+                found_ips.add(ip)
                 found.append({'ip': ip, 'name': data.get('name'), 'gpu': data.get('gpu'),
                               'vram_gb': data.get('vram_total_gb'), 'pin': data.get('pin'),
                               'self': ip in own})
@@ -1630,16 +1639,28 @@ async def handle_scan(request):
             pass
 
     hosts = []
-    for net in local_subnets():
+    seen_hosts = set()
+    # Probe own LAN IPs first so this machine appears immediately
+    for ip in sorted(own):
+        if ip != '127.0.0.1' and not ip.startswith(('198.18.', '198.19.', '169.254.')) and ip not in seen_hosts:
+            seen_hosts.add(ip)
+            hosts.append(ip)
+    for net in local_subnets()[:4]:
         for n in range(1, 255):
-            hosts.append(f'{net}.{n}')
-    sem = asyncio.Semaphore(48)
+            ip = f'{net}.{n}'
+            if ip not in seen_hosts:
+                seen_hosts.add(ip)
+                hosts.append(ip)
+    sem = asyncio.Semaphore(96)
 
     async def guarded(ip):
         async with sem:
             await probe(ip)
 
-    await asyncio.wait_for(asyncio.gather(*(guarded(h) for h in hosts)), timeout=12)
+    try:
+        await asyncio.wait_for(asyncio.gather(*(guarded(h) for h in hosts)), timeout=10)
+    except asyncio.TimeoutError:
+        pass
     found.sort(key=lambda x: (not x['self'], x['ip']))
     return web.json_response({'servers': found})
 
