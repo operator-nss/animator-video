@@ -139,11 +139,11 @@ SIZE_UNITS = {'B': 1, 'KB': 1000, 'MB': 1000**2, 'GB': 1000**3,
               'KIB': 1024, 'MIB': 1024**2, 'GIB': 1024**3}
 
 def pip_progress_args():
-    """Use pip's machine-readable byte progress when the installed pip supports it."""
+    """Use pip's machine-readable byte progress when the installed pip supports it (pip >= 25.1)."""
     try:
         import pip
         version = tuple(int(part) for part in pip.__version__.split('.')[:2])
-        return ['--progress-bar=raw'] if version >= (26, 0) else []
+        return ['--progress-bar=raw'] if version >= (25, 1) else []
     except Exception:
         return []
 
@@ -220,9 +220,10 @@ def setup_parse(line, step_id, state):
         previous = state.get('active_download')
         if previous and previous in SETUP['downloads']:
             old = SETUP['downloads'][previous]
-            if old.get('total') and old.get('current', 0) >= old['total']:
-                old['status'] = 'done'
-                old['percent'] = 100
+            old['status'] = 'done'
+            old['percent'] = 100
+            if old.get('total'):
+                old['current'] = old['total']
         lower = file_name.lower()
         known = next((pkg for pkg in ('torchvision', 'torchaudio', 'torch')
                       if lower.startswith(pkg + '-')), None)
@@ -237,6 +238,23 @@ def setup_parse(line, step_id, state):
     match = re.match(r'^Progress\s+(\d+)\s+of\s+(\d+)$', text)
     if match and state.get('active_download') in SETUP['downloads']:
         current, total = (int(value) for value in match.groups())
+        item = SETUP['downloads'][state['active_download']]
+        item['current'] = current
+        if total:
+            item['total'] = total
+            item['percent'] = min(100, round(current / total * 100))
+        if total and current >= total:
+            item['status'] = 'done'
+            item['percent'] = 100
+        return
+
+    # Fallback for pip < 25.1 progress lines like "----- 17.8/38.5 MB 10.8 MB/s"
+    match = re.search(r'([\d.]+)\s*/\s*([\d.]+)\s*([KMGT]?i?B)\b', text, re.I)
+    if match and step_id in ('torch', 'deps') and state.get('active_download') in SETUP['downloads']:
+        cur_val, tot_val, unit = match.groups()
+        mult = SIZE_UNITS.get(unit.upper(), 1)
+        current = int(float(cur_val) * mult)
+        total = int(float(tot_val) * mult)
         item = SETUP['downloads'][state['active_download']]
         item['current'] = current
         if total:
@@ -7851,28 +7869,32 @@ function renderSetupDownloads(st) {
   const overall = total ? Math.max(0, Math.min(100, Math.round(current / total * 100))) : null;
   const summary = overall === null
     ? `${completed.length} готово · ${unfinished.length} в работе`
-    : `${overall}% · ${fmtSetupBytes(current)} из ${fmtSetupBytes(total)}`;
+    : (current > 0 ? `${overall}% · ${fmtSetupBytes(current)} из ${fmtSetupBytes(total)}` : `Загрузка… · ${fmtSetupBytes(total)}`);
   const items = visible.map(item => {
-    const pct = Number(item.total) > 0 ? Math.max(0, Math.min(100, Number(item.percent || 0))) : null;
+    const hasTotal = Number(item.total) > 0;
+    const pct = hasTotal ? Math.max(0, Math.min(100, Number(item.percent || 0))) : null;
     const active = item.status === 'downloading' || item.status === 'verifying';
-    const labels = {queued:'В очереди', downloading:pct === null ? 'Загрузка…' : `${Math.round(pct)}%`,
+    const isIndet = active && (pct === null || (item.status === 'downloading' && Number(item.current || 0) === 0));
+    const labels = {queued:'В очереди', downloading:isIndet ? (hasTotal ? `Загрузка… · ${fmtSetupBytes(item.total)}` : 'Загрузка…') : `${Math.round(pct)}%`,
       verifying:'Проверка SHA-256', done:'Готово', error:'Ошибка'};
     const icon = item.status === 'done' ? ico('check', 12) : item.status === 'error' ? ico('alert-triangle', 12) : active ? ico('download', 12) : '·';
-    const amount = item.status === 'downloading' && pct !== null
+    const amount = item.status === 'downloading' && !isIndet && pct !== null
       ? `${fmtSetupBytes(item.current)} из ${fmtSetupBytes(item.total)}` : labels[item.status] || '';
-    return `<div class="setup-item ${active ? 'active' : ''} ${item.status || 'queued'} ${pct === null && active ? 'indeterminate' : ''}">
+    const fillW = item.status === 'queued' ? 0 : (isIndet ? 38 : (pct === null ? 0 : pct));
+    return `<div class="setup-item ${active ? 'active' : ''} ${item.status || 'queued'} ${isIndet ? 'indeterminate' : ''}">
       <div class="setup-item-top"><span class="setup-item-icon">${icon}</span>
         <span class="setup-item-name">${esc(setupFriendlyName(item))}</span>
         <span class="setup-item-state">${esc(amount)}</span></div>
-      <div class="setup-item-track"><span class="setup-item-fill" style="width:${pct === null ? 38 : pct}%"></span></div>
+      <div class="setup-item-track"><span class="setup-item-fill" style="width:${fillW}%"></span></div>
       ${item.file && item.file !== item.name ? `<div class="setup-item-file">${esc(item.file)}</div>` : ''}
     </div>`;
   }).join('');
   const hidden = Math.max(0, completed.length - Math.min(completed.length, 3));
+  const overallIndet = (overall === null || (overall === 0 && current === 0)) && st && st.running;
   return `<div class="setup-progress">
     <div class="setup-progress-head"><span class="setup-progress-title">Загрузка компонентов</span>
       <span class="setup-progress-summary">${summary}</span></div>
-    <div class="setup-overall ${overall === null && st && st.running ? 'indeterminate' : ''}"><span style="width:${overall === null ? 38 : overall}%"></span></div>
+    <div class="setup-overall ${overallIndet ? 'indeterminate' : ''}"><span style="width:${overallIndet ? 38 : (overall || 0)}%"></span></div>
     <div class="setup-items">${items}${hidden ? `<div class="note">Ещё ${hidden} уже загружено</div>` : ''}</div>
   </div>`;
 }
